@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import typing as t
 
-from pydantic import Field
+from pydantic import Field, PrivateAttr
 
 from sqlmesh.core.environment import EnvironmentNamingInfo
 from sqlmesh.core.snapshot import DeployabilityIndex, SnapshotId, SnapshotIntervals
@@ -43,8 +43,9 @@ class EvaluateSnapshot(PydanticModel, frozen=True):
     id: str
     snapshot: SnapshotId
     batches: t.List[Batch]
-    table_exists: bool
-    """Whether the physical table existed when the graph was compiled."""
+    table_exists: t.Optional[bool] = None
+    """True when the table is known to exist; None when the evaluator must check."""
+    auto_restatement_triggers: t.List[SnapshotId] = []
 
 
 class RecordAutoRestatements(PydanticModel, frozen=True):
@@ -105,6 +106,12 @@ class UnitResult(PydanticModel):
     status: t.Literal["done", "already_done", "preempted", "failed"]
     error: t.Optional[str] = None
     retryable: bool = False
+    _exception: t.Optional[Exception] = PrivateAttr(default=None)
+    """The original exception, for callers in the same process. Not serialized."""
+
+    @property
+    def exception(self) -> t.Optional[Exception]:
+        return self._exception
 
     @property
     def ok(self) -> bool:

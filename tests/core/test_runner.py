@@ -38,9 +38,20 @@ def _outcome(context: Context) -> t.Dict[str, t.Tuple[t.Any, ...]]:
     return outcome
 
 
-def test_local_runner_matches_built_in_run(init_and_plan_context: t.Callable):
+def test_local_runner_matches_built_in_run(init_and_plan_context: t.Callable, monkeypatch):
+    # sushi.raw_marketing draws from Python's global `random`, which other sushi models reseed,
+    # so its rows depend on which model ran just before it. Execution order is not part of the
+    # contract, so pin those draws.
+    import random
+
+    monkeypatch.setattr(random, "randint", lambda a, b: a)
+    monkeypatch.setattr(random, "sample", lambda population, k: list(population)[:k])
     built_in = _fixed_date_context(init_and_plan_context)
-    assert built_in.run("prod", skip_janitor=True, **RUN) == CompletionStatus.SUCCESS
+    # The baseline is the built-in scheduler, which Context.run no longer uses.
+    status = built_in.scheduler("prod").run(
+        "prod", auto_restatement_enabled=True, run_environment_statements=True, **RUN
+    )
+    assert status == CompletionStatus.SUCCESS
     expected = _outcome(built_in)
 
     context = _fixed_date_context(init_and_plan_context)

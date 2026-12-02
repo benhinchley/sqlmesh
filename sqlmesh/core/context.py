@@ -2821,16 +2821,20 @@ class GenericContext(BaseContext, t.Generic[C]):
                 select_models, no_auto_upstream, snapshots.values()
             )
 
-        completion_status = scheduler.run(
-            environment,
-            start=start,
-            end=end,
-            execution_time=execution_time,
-            ignore_cron=ignore_cron,
+        from sqlmesh.core.runner import LocalRunner, RunRequest, Runtime
+
+        runtime = Runtime.from_context(self)
+        runtime.snapshot_evaluator = scheduler.snapshot_evaluator
+        completion_status = LocalRunner(runtime, max_workers=self.concurrent_tasks).run(
+            RunRequest(
+                environment=environment,
+                start=start,
+                end=end,
+                execution_time=execution_time,
+                ignore_cron=ignore_cron,
+                selected_snapshots=select_models,
+            ),
             circuit_breaker=circuit_breaker,
-            selected_snapshots=select_models,
-            auto_restatement_enabled=environment.lower() == c.PROD,
-            run_environment_statements=True,
         )
 
         if completion_status.is_nothing_to_do:

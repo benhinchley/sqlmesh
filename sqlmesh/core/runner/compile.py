@@ -4,8 +4,7 @@
 Compiling writes nothing to state. Auto-restatement is computed in memory and recorded
 by a `RecordAutoRestatements` unit at the root of the graph.
 
-Prototype limitations: signal checks still run here (through `Scheduler.batch_intervals`),
-and deciding which tables to create reads warehouse metadata.
+Prototype limitation: signal checks still run here (through `Scheduler.batch_intervals`).
 """
 
 from __future__ import annotations
@@ -77,9 +76,10 @@ def compile_run(request: RunRequest, runtime: Runtime, run_id: t.Optional[str] =
     )
 
     root_ids: t.List[str] = []
+    triggers: t.Dict[SnapshotId, t.List[SnapshotId]] = {}
     if is_prod:
         # Same in-memory computation as Scheduler._run_or_audit; the state write moves into a unit.
-        auto_restated, _ = apply_auto_restatements(snapshots, execution_time)
+        auto_restated, triggers = apply_auto_restatements(snapshots, execution_time)
         unit = RecordAutoRestatements(
             id="record_auto_restatements",
             intervals=auto_restated,
@@ -110,23 +110,21 @@ def compile_run(request: RunRequest, runtime: Runtime, run_id: t.Optional[str] =
     batched_intervals = scheduler.batch_intervals(
         merged_intervals, deployability_index, env.naming_info, dag=snapshot_dag
     )
+    # Whether a table exists is checked when units run, after before_all statements, so
+    # compiling reads no warehouse metadata. Every candidate may need a table.
     to_create = {
         s.snapshot_id
-        for s in runtime.snapshot_evaluator.get_snapshots_to_create(
-            [
-                s
-                for s in merged_intervals
-                if not deployability_index.is_representative(s) or s in batched_intervals
-            ],
-            deployability_index,
-        )
+        for s in merged_intervals
+        if (not deployability_index.is_representative(s) or s in batched_intervals)
+        and s.is_model
+        and not s.is_symbolic
     }
     node_dag = scheduler._dag(
         batched_intervals, snapshot_dag=snapshot_dag, snapshots_to_create=to_create
     )
 
     by_name = {s.name: s.snapshot_id for s in snapshots.values()}
-    _add_scheduling_nodes(graph, node_dag, by_name, to_create, root_ids)
+    _add_scheduling_nodes(graph, node_dag, by_name, to_create, root_ids, triggers)
 
     if request.run_environment_statements:
         before = EnvironmentStatements(id="before_all", stage="before_all")
@@ -152,6 +150,7 @@ def _add_scheduling_nodes(
     by_name: t.Dict[str, SnapshotId],
     to_create: t.Set[SnapshotId],
     root_ids: t.List[str],
+    triggers: t.Dict[SnapshotId, t.List[SnapshotId]],
 ) -> None:
     """Converts the scheduler's node DAG into units, folding away its dummy nodes."""
     upstream = node_dag.graph
@@ -176,7 +175,9 @@ def _add_scheduling_nodes(
                 id=unit_id,
                 snapshot=snapshot_id,
                 batches=[Batch(interval=node.interval, index=node.batch_index)],
-                table_exists=snapshot_id not in to_create,
+                # True when a CreateTable unit runs first; None lets the evaluator check.
+                table_exists=None if snapshot_id in to_create else True,
+                auto_restatement_triggers=triggers.get(snapshot_id, []),
             )
         elif isinstance(node, CreateNode):
             graph.units[unit_id] = CreateTable(id=unit_id, snapshot=snapshot_id)

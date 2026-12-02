@@ -10,6 +10,7 @@ from sqlmesh.core.environment import execute_environment_statements
 from sqlmesh.core.macros import RuntimeStage
 from sqlmesh.core.runner.runtime import Runtime
 from sqlmesh.core.runner.units import (
+    Batch,
     CreateTable,
     EnvironmentStatements,
     EvaluateSnapshot,
@@ -18,8 +19,11 @@ from sqlmesh.core.runner.units import (
     WorkGraph,
     WorkUnit,
 )
-from sqlmesh.core.snapshot import Snapshot
+from sqlmesh.core.model.definition import AuditResult
+from sqlmesh.core.scheduler import Scheduler
+from sqlmesh.core.snapshot import Snapshot, SnapshotIdBatch
 from sqlmesh.core.snapshot.definition import Interval
+from sqlmesh.utils.date import now_timestamp
 
 logger = logging.getLogger(__name__)
 
@@ -38,7 +42,9 @@ def execute(unit: WorkUnit, graph: WorkGraph, runtime: Runtime) -> UnitResult:
         return _execute(unit, graph, runtime)
     except Exception as ex:
         logger.info("Unit %s failed", unit.id, exc_info=ex)
-        return UnitResult(status="failed", error=str(ex))
+        result = UnitResult(status="failed", error=str(ex))
+        result._exception = ex
+        return result
 
 
 def _execute(unit: WorkUnit, graph: WorkGraph, runtime: Runtime) -> UnitResult:
@@ -73,6 +79,10 @@ def _execute(unit: WorkUnit, graph: WorkGraph, runtime: Runtime) -> UnitResult:
     snapshot = snapshots[unit.snapshot]
 
     if isinstance(unit, CreateTable):
+        if not runtime.snapshot_evaluator.get_snapshots_to_create(
+            [runtime.with_current_intervals(snapshot)], graph.deployability_index
+        ):
+            return UnitResult(status="already_done")
         runtime.snapshot_evaluator.create_snapshot(
             snapshot=snapshot,
             snapshots=by_name,
@@ -89,21 +99,51 @@ def _execute(unit: WorkUnit, graph: WorkGraph, runtime: Runtime) -> UnitResult:
     for batch in unit.batches:
         if _is_recorded(current, batch.interval, graph):
             continue
-        start, end = batch.interval
-        scheduler.evaluate(
-            snapshot=snapshot,
-            environment_naming_info=graph.naming_info,
-            start=start,
-            end=end,
-            execution_time=graph.execution_time,
-            deployability_index=graph.deployability_index,
-            batch_index=batch.index,
-            # Later batches run after the first one created the table.
-            target_table_exists=unit.table_exists or batch.index > 0,
-            selected_models=graph.selected_models,
-        )
+        runtime.console.start_snapshot_evaluation_progress(snapshot)
+        started_ts = now_timestamp()
+        audit_results: t.List[AuditResult] = []
+        duration_ms: t.Optional[int] = None
+        try:
+            audit_results = _evaluate_batch(scheduler, snapshot, unit, batch, graph)
+            duration_ms = now_timestamp() - started_ts
+        finally:
+            failed_audits = sum(1 for r in audit_results if r.count)
+            runtime.console.update_snapshot_evaluation_progress(
+                snapshot,
+                batch.interval,
+                batch.index,
+                duration_ms,
+                len(audit_results) - failed_audits,
+                failed_audits,
+                execution_stats=runtime.snapshot_evaluator.execution_tracker.get_execution_stats(
+                    SnapshotIdBatch(snapshot_id=snapshot.snapshot_id, batch_id=batch.index)
+                ),
+                auto_restatement_triggers=unit.auto_restatement_triggers or None,
+            )
         ran = True
     return UnitResult(status="done" if ran else "already_done")
+
+
+def _evaluate_batch(
+    scheduler: Scheduler,
+    snapshot: Snapshot,
+    unit: EvaluateSnapshot,
+    batch: Batch,
+    graph: WorkGraph,
+) -> t.List[AuditResult]:
+    start, end = batch.interval
+    return scheduler.evaluate(
+        snapshot=snapshot,
+        environment_naming_info=graph.naming_info,
+        start=start,
+        end=end,
+        execution_time=graph.execution_time,
+        deployability_index=graph.deployability_index,
+        batch_index=batch.index,
+        # Later batches run after the first one created the table.
+        target_table_exists=True if batch.index > 0 else unit.table_exists,
+        selected_models=graph.selected_models,
+    )
 
 
 def _is_recorded(snapshot: Snapshot, interval: Interval, graph: WorkGraph) -> bool:
