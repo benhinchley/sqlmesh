@@ -44,7 +44,7 @@ def test_local_runner_matches_built_in_run(init_and_plan_context: t.Callable):
     expected = _outcome(built_in)
 
     context = _fixed_date_context(init_and_plan_context)
-    runtime = Runtime(context.state_sync, context.snapshot_evaluator, context.default_catalog)
+    runtime = Runtime.from_context(context)
     graph = compile_run(RunRequest(environment="prod", **RUN), runtime)
 
     # The graph survives a round trip through JSON, as it would to another process.
@@ -64,7 +64,7 @@ def test_local_runner_matches_built_in_run(init_and_plan_context: t.Callable):
 
 def test_units_are_preempted_when_a_plan_lands(init_and_plan_context: t.Callable):
     context = _fixed_date_context(init_and_plan_context)
-    runtime = Runtime(context.state_sync, context.snapshot_evaluator, context.default_catalog)
+    runtime = Runtime.from_context(context)
     graph = compile_run(RunRequest(environment="prod", **RUN), runtime)
     stale = graph.copy(
         update={"origin": graph.origin.copy(update={"expected_plan_id": "another-plan"})}
@@ -77,3 +77,49 @@ def test_units_are_preempted_when_a_plan_lands(init_and_plan_context: t.Callable
     snapshots = context.state_sync.get_snapshots(env.snapshots).values()
     context.state_sync.refresh_snapshot_intervals(snapshots)
     assert not any(s.intervals for s in snapshots)
+
+
+def test_runtime_from_config_runs_without_project_files(
+    init_and_plan_context: t.Callable, tmp_path, monkeypatch
+):
+    from sqlmesh.core.config import DuckDBConnectionConfig, GatewayConfig
+
+    # A database file, so a second runtime sees the state the project wrote.
+    project_context, _ = init_and_plan_context("examples/sushi")
+    config = project_context.config.copy(
+        update={
+            "gateways": {
+                "local": GatewayConfig(
+                    connection=DuckDBConnectionConfig(database=str(tmp_path / "db.duckdb"))
+                )
+            },
+            "default_gateway": "local",
+        }
+    )
+    context = Context(paths=project_context.path, config=config)
+    for model in context.models.values():
+        if model.start:
+            context.upsert_model(model.name, start="2022-01-01")
+    push_plan(context, context.plan("prod", no_prompts=True))
+    context.close()
+
+    # The worker has config only: no project directory, no Context.
+    worker_dir = tmp_path / "worker"
+    worker_dir.mkdir()
+    monkeypatch.chdir(worker_dir)
+    runtime = Runtime.from_config(config, cache_dir=worker_dir / ".cache")
+    try:
+        status = LocalRunner(runtime).run(RunRequest(environment="prod", **RUN))
+        assert status == CompletionStatus.SUCCESS
+        env = runtime.state_sync.get_environment("prod")
+        assert env
+        snapshots = runtime.state_sync.get_snapshots(env.snapshots)
+        runtime.state_sync.refresh_snapshot_intervals(snapshots.values())
+        orders = next(s for s in snapshots.values() if s.name.endswith('"orders"'))
+        assert orders.intervals
+        row = runtime.snapshot_evaluator.adapter.fetchone(
+            f"SELECT COUNT(*) FROM {orders.table_name()}"
+        )
+        assert row and row[0] > 0
+    finally:
+        runtime.close()

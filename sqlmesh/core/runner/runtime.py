@@ -1,22 +1,44 @@
 # SPDX-License-Identifier: Apache-2.0
 """The resources units execute with.
 
-Prototype: built from an existing Context's parts. `Runtime.from_config`, which builds them
-without a project, is a later step.
+`Runtime.from_config` builds everything from config alone, with no project files, so a
+worker that only has config can execute units. `Runtime.from_context` reuses the parts of
+an existing Context.
 """
 
 from __future__ import annotations
 
+import logging
 import threading
 import typing as t
 from dataclasses import dataclass, field
+from pathlib import Path
 
+from sqlmesh.core import constants as c
 from sqlmesh.core.console import Console, get_console
 from sqlmesh.core.environment import Environment
 from sqlmesh.core.notification_target import NotificationTargetManager
 from sqlmesh.core.scheduler import Scheduler
 from sqlmesh.core.snapshot import Snapshot, SnapshotEvaluator, SnapshotId
 from sqlmesh.core.state_sync import StateSync
+
+if t.TYPE_CHECKING:
+    from sqlmesh.core.config import Config
+    from sqlmesh.core.config.connection import ConnectionConfig
+    from sqlmesh.core.context import GenericContext
+    from sqlmesh.core.engine_adapter import EngineAdapter
+
+
+@dataclass
+class _ConfigView:
+    """The parts of a Context that scheduler configs read to build state and catalogs."""
+
+    config: Config
+    gateway: t.Optional[str]
+    connection_config: ConnectionConfig
+    cache_dir: Path
+    console: Console
+    engine_adapters: t.Dict[str, EngineAdapter]
 
 
 @dataclass
@@ -26,6 +48,73 @@ class Runtime:
     default_catalog: t.Optional[str]
     console: Console = field(default_factory=get_console)
     notification_target_manager: t.Optional[NotificationTargetManager] = None
+
+    @classmethod
+    def from_config(
+        cls,
+        config: Config,
+        gateway: t.Optional[str] = None,
+        *,
+        state_sync: t.Optional[StateSync] = None,
+        cache_dir: t.Optional[Path] = None,
+        concurrent_tasks: t.Optional[int] = None,
+        console: t.Optional[Console] = None,
+    ) -> Runtime:
+        """Builds engine adapters, state and the snapshot evaluator from config alone."""
+        console = console or get_console()
+        selected = (gateway or config.default_gateway_name).lower()
+        connection = config.get_connection(selected)
+        concurrent_tasks = concurrent_tasks or connection.concurrent_tasks
+        adapters = {selected: connection.create_engine_adapter()}
+        for name in config.gateways:
+            if name not in adapters:
+                adapters[name] = config.get_connection(name).create_engine_adapter(
+                    concurrent_tasks=concurrent_tasks
+                )
+
+        scheduler_config = config.get_scheduler(gateway)
+        view = _ConfigView(
+            config=config,
+            gateway=gateway,
+            connection_config=connection,
+            cache_dir=cache_dir or Path(config.cache_dir or c.CACHE),
+            console=console,
+            engine_adapters=adapters,
+        )
+        context = t.cast("GenericContext", view)
+        # Also injects virtual catalogs into adapters that need them, so it runs before
+        # the adapters are copied into the evaluator.
+        default_catalogs = scheduler_config.get_default_catalog_per_gateway(context)
+        state_sync = state_sync or scheduler_config.create_state_sync(context)
+
+        evaluator = SnapshotEvaluator(
+            {
+                name: adapter.with_settings(execute_log_level=logging.INFO)
+                for name, adapter in adapters.items()
+            },
+            ddl_concurrent_tasks=concurrent_tasks,
+            selected_gateway=selected,
+        )
+        return cls(
+            state_sync=state_sync,
+            snapshot_evaluator=evaluator,
+            default_catalog=default_catalogs.get(selected),
+            console=console,
+        )
+
+    @classmethod
+    def from_context(cls, context: GenericContext) -> Runtime:
+        return cls(
+            state_sync=context.state_sync,
+            snapshot_evaluator=context.snapshot_evaluator,
+            default_catalog=context.default_catalog,
+            console=context.console,
+            notification_target_manager=context.notification_target_manager,
+        )
+
+    def close(self) -> None:
+        self.snapshot_evaluator.close()
+        self.state_sync.close()
 
     def scheduler(self, snapshots: t.Iterable[Snapshot]) -> Scheduler:
         return Scheduler(
