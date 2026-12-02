@@ -6,6 +6,7 @@ from contextvars import Context
 from sqlmesh.core.snapshot import SnapshotId, SnapshotInfoLike
 from sqlmesh.utils.dag import DAG
 from sqlmesh.utils.errors import ConfigError, SQLMeshError
+from sqlmesh.utils.walker import GraphWalker
 
 H = t.TypeVar("H", bound=t.Hashable)
 S = t.TypeVar("S", bound=SnapshotInfoLike)
@@ -71,7 +72,7 @@ class ConcurrentDAGExecutor(t.Generic[H]):
                 with self._unprocessed_nodes_lock:
                     self._submit_next_nodes(pool)
                 self._finished_future.result()
-            return self._node_errors, self._skipped_nodes
+            return self._node_errors, self._walker.skipped
         finally:
             self._context = None
 
@@ -86,8 +87,8 @@ class ConcurrentDAGExecutor(t.Generic[H]):
             with self._unprocessed_nodes_lock:
                 if self._finished_future.done():
                     return
-                self._unprocessed_nodes_num -= 1
-                self._submit_next_nodes(executor, node)
+                self._walker.finish(node)
+                self._submit_next_nodes(executor)
         except Exception as ex:
             error = NodeExecutionFailedError(node)
             error.__cause__ = ex
@@ -98,31 +99,25 @@ class ConcurrentDAGExecutor(t.Generic[H]):
                 if self.raise_on_error:
                     self._finished_future.set_exception(error)
                     return
-                self._unprocessed_nodes_num -= 1
                 self._node_errors.append(error)
-                self._skip_next_nodes(node)
+                self._walker.finish(node, failed=True)
+                if self._walker.done:
+                    self._finished_future.set_result(None)
         except BaseException as ex:
             with self._unprocessed_nodes_lock:
                 if not self._finished_future.done():
                     self._finished_future.set_exception(ex)
 
-    def _submit_next_nodes(self, executor: Executor, processed_node: t.Optional[H] = None) -> None:
+    def _submit_next_nodes(self, executor: Executor) -> None:
         if self._finished_future.done():
             return
 
-        if not self._unprocessed_nodes_num:
+        if self._walker.done:
             self._finished_future.set_result(None)
             return
 
-        submitted_nodes = []
-        for next_node, deps in self._unprocessed_nodes.items():
-            if processed_node:
-                deps.discard(processed_node)
-            if not deps:
-                submitted_nodes.append(next_node)
-
-        for submitted_node in submitted_nodes:
-            self._unprocessed_nodes.pop(submitted_node)
+        for submitted_node in self._walker.ready():
+            self._walker.start(submitted_node)
             if self._context is None:
                 executor.submit(self._process_node, submitted_node, executor)
             else:
@@ -130,40 +125,12 @@ class ConcurrentDAGExecutor(t.Generic[H]):
                     self._context.copy().run, self._process_node, submitted_node, executor
                 )
 
-    def _skip_next_nodes(self, parent: H) -> None:
-        if self._finished_future.done():
-            return
-
-        if not self._unprocessed_nodes_num:
-            self._finished_future.set_result(None)
-            return
-
-        skipped_nodes = {node for node, deps in self._unprocessed_nodes.items() if parent in deps}
-
-        while skipped_nodes:
-            self._skipped_nodes.extend(skipped_nodes)
-
-            for skipped_node in skipped_nodes:
-                self._unprocessed_nodes_num -= 1
-                self._unprocessed_nodes.pop(skipped_node)
-
-            skipped_nodes = {
-                node
-                for node, deps in self._unprocessed_nodes.items()
-                if skipped_nodes.intersection(deps)
-            }
-
-        if not self._unprocessed_nodes_num:
-            self._finished_future.set_result(None)
-
     def _init_state(self) -> None:
-        self._unprocessed_nodes = self.dag.graph
-        self._unprocessed_nodes_num = len(self._unprocessed_nodes)
+        self._walker: GraphWalker[H] = GraphWalker(self.dag.graph)
         self._unprocessed_nodes_lock = Lock()
         self._finished_future = Future()  # type: ignore
 
         self._node_errors: t.List[NodeExecutionFailedError[H]] = []
-        self._skipped_nodes: t.List[H] = []
 
 
 def concurrent_apply_to_snapshots(
