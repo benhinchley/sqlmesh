@@ -18,9 +18,11 @@ from sqlmesh.core import constants as c
 from sqlmesh.core.console import Console, get_console
 from sqlmesh.core.environment import Environment
 from sqlmesh.core.notification_target import NotificationTargetManager
+from sqlmesh.core.plan.definition import EvaluatablePlan
 from sqlmesh.core.scheduler import Scheduler
 from sqlmesh.core.snapshot import Snapshot, SnapshotEvaluator, SnapshotId
 from sqlmesh.core.state_sync import StateSync
+from sqlmesh.utils.errors import SQLMeshError
 
 if t.TYPE_CHECKING:
     from sqlmesh.core.config import Config
@@ -48,6 +50,8 @@ class Runtime:
     default_catalog: t.Optional[str]
     console: Console = field(default_factory=get_console)
     notification_target_manager: t.Optional[NotificationTargetManager] = None
+    concurrent_tasks: int = 1
+    """Workers for the parts of SQLMesh that still run their own pool, such as audits."""
 
     @classmethod
     def from_config(
@@ -100,6 +104,7 @@ class Runtime:
             snapshot_evaluator=evaluator,
             default_catalog=default_catalogs.get(selected),
             console=console,
+            concurrent_tasks=concurrent_tasks,
         )
 
     @classmethod
@@ -110,6 +115,7 @@ class Runtime:
             default_catalog=context.default_catalog,
             console=context.console,
             notification_target_manager=context.notification_target_manager,
+            concurrent_tasks=context.concurrent_tasks,
         )
 
     def close(self) -> None:
@@ -122,6 +128,7 @@ class Runtime:
             self.snapshot_evaluator,
             self.state_sync,
             default_catalog=self.default_catalog,
+            max_workers=self.concurrent_tasks,
             console=self.console,
             notification_target_manager=self.notification_target_manager,
         )
@@ -144,12 +151,26 @@ class Runtime:
 
     def with_current_intervals(self, snapshot: Snapshot) -> Snapshot:
         """A copy of the snapshot with its intervals as currently recorded in state."""
-        snapshot = snapshot.copy()
+        return self.current_intervals([snapshot])[0]
+
+    def current_intervals(self, snapshots: t.Iterable[Snapshot]) -> t.List[Snapshot]:
+        """Copies of the snapshots with their intervals as currently recorded in state."""
+        copies = [s.copy() for s in snapshots]
         with self._state_lock:
-            self.state_sync.refresh_snapshot_intervals([snapshot])
-        return snapshot
+            self.state_sync.refresh_snapshot_intervals(copies)
+        return copies
+
+    def put_plan(self, plan: EvaluatablePlan) -> None:
+        """Prototype stand-in for storing plans in state: keeps them for this runtime only."""
+        self._plans[plan.plan_id] = plan
+
+    def get_plan(self, plan_id: str) -> EvaluatablePlan:
+        if plan_id not in self._plans:
+            raise SQLMeshError(f"Plan '{plan_id}' was not found.")
+        return self._plans[plan_id]
 
     def __post_init__(self) -> None:
         # Not every state connection allows reads from several threads at once.
         self._state_lock = threading.RLock()
         self._snapshots: t.Dict[t.FrozenSet[SnapshotId], t.Dict[SnapshotId, Snapshot]] = {}
+        self._plans: t.Dict[str, EvaluatablePlan] = {}

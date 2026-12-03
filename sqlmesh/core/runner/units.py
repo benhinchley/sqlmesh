@@ -13,7 +13,7 @@ from pydantic import Field, PrivateAttr
 
 from sqlmesh.core.environment import EnvironmentNamingInfo
 from sqlmesh.core.snapshot import DeployabilityIndex, SnapshotId, SnapshotIntervals
-from sqlmesh.core.snapshot.definition import Interval, SnapshotNameVersion
+from sqlmesh.core.snapshot.definition import Interval, SnapshotNameVersion, SnapshotTableInfo
 from sqlmesh.utils.pydantic import PydanticModel
 from sqlmesh.utils.walker import GraphWalker
 
@@ -21,10 +21,12 @@ from sqlmesh.utils.walker import GraphWalker
 class Origin(PydanticModel, frozen=True):
     """What a unit belongs to, and the environment state it was compiled against."""
 
-    kind: t.Literal["run"] = "run"
+    kind: t.Literal["run", "plan"] = "run"
     id: str
+    """The run ID, or the plan ID for plans."""
     environment: str
-    expected_plan_id: str
+    expected_plan_id: str = ""
+    """Runs only: the environment's plan when the run was compiled, used as a fence."""
 
 
 class Batch(PydanticModel, frozen=True):
@@ -61,10 +63,110 @@ class EnvironmentStatements(PydanticModel, frozen=True):
     stage: t.Literal["before_all", "after_all"]
 
 
+class RecordIntervals(PydanticModel, frozen=True):
+    """Records intervals without evaluating anything, then logs `message` if set."""
+
+    kind: t.Literal["record_intervals"] = "record_intervals"
+    id: str
+    intervals: t.List[SnapshotIntervals] = []
+    message: t.Optional[str] = None
+
+
+# Plan units. Each reads the plan it belongs to through `Runtime.get_plan(origin.id)`.
+
+
+class PushSnapshots(PydanticModel, frozen=True):
+    kind: t.Literal["push_snapshots"] = "push_snapshots"
+    id: str
+    intervals: t.List[SnapshotIntervals] = []
+    """Dev intervals that new forward-only snapshots inherit."""
+
+
+class CreateSchemas(PydanticModel, frozen=True):
+    kind: t.Literal["create_schemas"] = "create_schemas"
+    id: str
+    snapshots: t.List[SnapshotId]
+
+
+class UpdatePhysicalLayer(PydanticModel, frozen=True):
+    """Creates the tables of a plan that needs no backfill."""
+
+    kind: t.Literal["update_physical_layer"] = "update_physical_layer"
+    id: str
+    snapshots: t.List[SnapshotId]
+
+
+class AuditSnapshots(PydanticModel, frozen=True):
+    kind: t.Literal["audit_snapshots"] = "audit_snapshots"
+    id: str
+    snapshots: t.List[SnapshotId]
+
+
+class ClearRestatedIntervals(PydanticModel, frozen=True):
+    """Clears restated intervals in other environments, using state as it is when it runs."""
+
+    kind: t.Literal["clear_restated_intervals"] = "clear_restated_intervals"
+    id: str
+
+
+class UpdateEnvironmentRecord(PydanticModel, frozen=True):
+    kind: t.Literal["update_environment_record"] = "update_environment_record"
+    id: str
+    no_gaps_snapshot_names: t.Set[str] = set()
+
+
+class MigrateSchemas(PydanticModel, frozen=True):
+    kind: t.Literal["migrate_schemas"] = "migrate_schemas"
+    id: str
+    snapshots: t.List[SnapshotId]
+
+
+class Unpause(PydanticModel, frozen=True):
+    kind: t.Literal["unpause"] = "unpause"
+    id: str
+    snapshots: t.List[SnapshotTableInfo]
+
+
+class UpdateViews(PydanticModel, frozen=True):
+    kind: t.Literal["update_views"] = "update_views"
+    id: str
+    promoted: t.List[SnapshotTableInfo] = []
+    demoted: t.List[SnapshotTableInfo] = []
+    demoted_naming_info: t.Optional[EnvironmentNamingInfo] = None
+
+
+class FinalizeEnvironment(PydanticModel, frozen=True):
+    kind: t.Literal["finalize_environment"] = "finalize_environment"
+    id: str
+
+
 WorkUnit = t.Annotated[
-    t.Union[CreateTable, EvaluateSnapshot, RecordAutoRestatements, EnvironmentStatements],
+    t.Union[
+        CreateTable,
+        EvaluateSnapshot,
+        RecordAutoRestatements,
+        EnvironmentStatements,
+        RecordIntervals,
+        PushSnapshots,
+        CreateSchemas,
+        UpdatePhysicalLayer,
+        AuditSnapshots,
+        ClearRestatedIntervals,
+        UpdateEnvironmentRecord,
+        MigrateSchemas,
+        Unpause,
+        UpdateViews,
+        FinalizeEnvironment,
+    ],
     Field(discriminator="kind"),
 ]
+
+
+class Phase(PydanticModel, frozen=True):
+    """A named group of units. Every unit of a phase waits for all units of the one before."""
+
+    name: str
+    units: t.List[str]
 
 
 class WorkGraph(PydanticModel):
@@ -82,9 +184,18 @@ class WorkGraph(PydanticModel):
     start: t.Optional[int] = None
     end: t.Optional[int] = None
     execution_time: int
-    selected_models: t.Set[str] = set()
+    selected_models: t.Optional[t.Set[str]] = set()
+    allow_destructive_models: t.Set[str] = set()
+    allow_additive_models: t.Set[str] = set()
+    rebuilt_snapshots: t.List[SnapshotId] = []
+    """Snapshots evaluated as if they had no intervals, because they need a full rebuild."""
+    restated_intervals: t.List[t.Tuple[SnapshotId, Interval]] = []
+    """Intervals evaluated again even though they are recorded."""
     units: t.Dict[str, WorkUnit] = {}
     upstream: t.Dict[str, t.List[str]] = {}
+    phases: t.List[Phase] = []
+    """Plans only: the plan's stages in order. Edges already enforce it; runners may use
+    it to report progress per stage."""
     finalizers: t.List[WorkUnit] = []
 
     @property
@@ -116,3 +227,9 @@ class UnitResult(PydanticModel):
     @property
     def ok(self) -> bool:
         return self.status in ("done", "already_done")
+
+    def raise_for_status(self) -> None:
+        if not self.ok:
+            from sqlmesh.utils.errors import SQLMeshError
+
+            raise self._exception or SQLMeshError(self.error or self.status)

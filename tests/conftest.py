@@ -33,7 +33,7 @@ from sqlmesh.core import lineage
 from sqlmesh.core.macros import macro
 from sqlmesh.core.model import IncrementalByTimeRangeKind, SqlModel, model
 from sqlmesh.core.model.kind import OnDestructiveChange, OnAdditiveChange
-from sqlmesh.core.plan import BuiltInPlanEvaluator, Plan, stages as plan_stages
+from sqlmesh.core.plan import Plan
 from sqlmesh.core.snapshot import (
     DeployabilityIndex,
     Node,
@@ -277,33 +277,27 @@ def duck_conn() -> duckdb.DuckDBPyConnection:
 
 
 def push_plan(context: Context, plan: Plan) -> None:
-    plan_evaluator = BuiltInPlanEvaluator(
-        context.state_sync,
-        context.snapshot_evaluator,
-        context.create_scheduler,
-        context.default_catalog,
-    )
-    deployability_index = DeployabilityIndex.create(context.snapshots.values())
+    """Pushes a plan's snapshots, tables and views without backfilling or auditing."""
+    from sqlmesh.core.runner import Runtime, compile_plan, execute
+    from sqlmesh.core.runner import units
+
+    runtime = Runtime.from_context(context)
     evaluatable_plan = plan.to_evaluatable().copy(update={"skip_backfill": True})
-    stages = plan_stages.build_plan_stages(
-        evaluatable_plan, context.state_sync, context.default_catalog
+    runtime.put_plan(evaluatable_plan)
+    graph = compile_plan(evaluatable_plan, runtime)
+    graph.deployability_index = DeployabilityIndex.create(context.snapshots.values())
+    kinds = (
+        units.PushSnapshots,
+        units.CreateSchemas,
+        units.UpdatePhysicalLayer,
+        units.UpdateEnvironmentRecord,
+        units.UpdateViews,
+        units.FinalizeEnvironment,
     )
-    for stage in stages:
-        if isinstance(stage, plan_stages.CreateSnapshotRecordsStage):
-            plan_evaluator.visit_create_snapshot_records_stage(stage, evaluatable_plan)
-        elif isinstance(stage, plan_stages.PhysicalLayerSchemaCreationStage):
-            stage.deployability_index = deployability_index
-            plan_evaluator.visit_physical_layer_schema_creation_stage(stage, evaluatable_plan)
-        elif isinstance(stage, plan_stages.PhysicalLayerUpdateStage):
-            stage.deployability_index = deployability_index
-            plan_evaluator.visit_physical_layer_update_stage(stage, evaluatable_plan)
-        elif isinstance(stage, plan_stages.EnvironmentRecordUpdateStage):
-            plan_evaluator.visit_environment_record_update_stage(stage, evaluatable_plan)
-        elif isinstance(stage, plan_stages.VirtualLayerUpdateStage):
-            stage.deployability_index = deployability_index
-            plan_evaluator.visit_virtual_layer_update_stage(stage, evaluatable_plan)
-        elif isinstance(stage, plan_stages.FinalizeEnvironmentStage):
-            plan_evaluator.visit_finalize_environment_stage(stage, evaluatable_plan)
+    for phase in graph.phases:
+        for unit_id in phase.units:
+            if isinstance(graph.units[unit_id], kinds):
+                execute(graph.units[unit_id], graph, runtime).raise_for_status()
 
 
 @pytest.fixture()

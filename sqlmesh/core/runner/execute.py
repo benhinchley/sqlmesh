@@ -6,24 +6,41 @@ from __future__ import annotations
 import logging
 import typing as t
 
+from sqlmesh.core import analytics
 from sqlmesh.core.environment import execute_environment_statements
+from sqlmesh.core.execution_observation import action
 from sqlmesh.core.macros import RuntimeStage
+from sqlmesh.core.model.definition import AuditResult
+from sqlmesh.core.plan.common import identify_restatement_intervals_across_snapshot_versions
+from sqlmesh.core.plan.definition import EvaluatablePlan
 from sqlmesh.core.runner.runtime import Runtime
 from sqlmesh.core.runner.units import (
+    AuditSnapshots,
     Batch,
+    ClearRestatedIntervals,
+    CreateSchemas,
     CreateTable,
     EnvironmentStatements,
     EvaluateSnapshot,
+    FinalizeEnvironment,
+    MigrateSchemas,
+    PushSnapshots,
     RecordAutoRestatements,
+    RecordIntervals,
     UnitResult,
+    Unpause,
+    UpdateEnvironmentRecord,
+    UpdatePhysicalLayer,
+    UpdateViews,
     WorkGraph,
     WorkUnit,
 )
-from sqlmesh.core.model.definition import AuditResult
 from sqlmesh.core.scheduler import Scheduler
-from sqlmesh.core.snapshot import Snapshot, SnapshotIdBatch
-from sqlmesh.core.snapshot.definition import Interval
-from sqlmesh.utils.date import now_timestamp
+from sqlmesh.core.snapshot import Snapshot, SnapshotCreationFailedError, SnapshotId, SnapshotIdBatch
+from sqlmesh.core.snapshot.definition import Interval, SnapshotTableInfo, to_view_mapping
+from sqlmesh.utils.concurrency import NodeExecutionFailedError
+from sqlmesh.utils.date import TimeLike, now, now_timestamp, to_timestamp
+from sqlmesh.utils.errors import ConflictingPlanError, PlanError
 
 logger = logging.getLogger(__name__)
 
@@ -31,12 +48,13 @@ logger = logging.getLogger(__name__)
 def execute(unit: WorkUnit, graph: WorkGraph, runtime: Runtime) -> UnitResult:
     """Executes one unit. Never raises for a failure of the unit itself.
 
-    Before doing any work, it checks that the environment still has the plan the graph
-    was compiled against, and skips batches whose intervals are already recorded.
+    Before a run's unit does any work, it checks that the environment still has the plan
+    the run was compiled against. Evaluations skip batches whose intervals are recorded.
     """
-    env = runtime.environment(graph.origin.environment)
-    if not env or env.plan_id != graph.origin.expected_plan_id or not env.finalized_ts:
-        return UnitResult(status="preempted")
+    if graph.origin.kind == "run":
+        env = runtime.environment(graph.origin.environment)
+        if not env or env.plan_id != graph.origin.expected_plan_id or not env.finalized_ts:
+            return UnitResult(status="preempted")
 
     try:
         return _execute(unit, graph, runtime)
@@ -47,54 +65,327 @@ def execute(unit: WorkUnit, graph: WorkGraph, runtime: Runtime) -> UnitResult:
         return result
 
 
+def graph_snapshots(graph: WorkGraph, runtime: Runtime) -> t.Dict[SnapshotId, Snapshot]:
+    """Every snapshot of the graph's environment.
+
+    A plan's new snapshots come from the plan, because they may not be in state yet and
+    state does not keep seed content.
+    """
+    if graph.origin.kind != "plan":
+        return runtime.snapshots(graph.snapshot_ids)
+    new = {s.snapshot_id: s for s in runtime.get_plan(graph.origin.id).new_snapshots}
+    stored = runtime.snapshots([s for s in graph.snapshot_ids if s not in new])
+    return {**stored, **new}
+
+
 def _execute(unit: WorkUnit, graph: WorkGraph, runtime: Runtime) -> UnitResult:
+    state = runtime.state_sync
     if isinstance(unit, RecordAutoRestatements):
         if unit.intervals:
-            runtime.state_sync.add_snapshots_intervals(unit.intervals)
-        runtime.state_sync.update_auto_restatements(dict(unit.next_auto_restatement_ts))
+            state.add_snapshots_intervals(unit.intervals)
+        state.update_auto_restatements(dict(unit.next_auto_restatement_ts))
         return UnitResult(status="done")
 
-    snapshots = runtime.snapshots(graph.snapshot_ids)
+    if isinstance(unit, RecordIntervals):
+        if unit.intervals:
+            state.add_snapshots_intervals(unit.intervals)
+        if unit.message:
+            runtime.console.log_success(unit.message)
+        return UnitResult(status="done")
+
+    plan = runtime.get_plan(graph.origin.id) if graph.origin.kind == "plan" else None
+    snapshots = graph_snapshots(graph, runtime)
     by_name = {s.name: s for s in snapshots.values()}
 
     if isinstance(unit, EnvironmentStatements):
+        stage = RuntimeStage.BEFORE_ALL if unit.stage == "before_all" else RuntimeStage.AFTER_ALL
+        start: t.Optional[TimeLike]
+        end: t.Optional[TimeLike]
+        execution_time: t.Optional[TimeLike]
+        if plan:
+            statements = plan.environment_statements or []
+            start, end, execution_time = plan.start, plan.end, plan.execution_time
+        else:
+            statements = state.get_environment_statements(graph.naming_info.name)
+            start, end, execution_time = graph.start, graph.end, graph.execution_time
         execute_environment_statements(
             adapter=runtime.snapshot_evaluator.adapter,
-            environment_statements=runtime.state_sync.get_environment_statements(
-                graph.naming_info.name
-            ),
-            runtime_stage=RuntimeStage.BEFORE_ALL
-            if unit.stage == "before_all"
-            else RuntimeStage.AFTER_ALL,
+            environment_statements=statements,
+            runtime_stage=stage,
             environment_naming_info=graph.naming_info,
             default_catalog=runtime.default_catalog,
             snapshots=by_name,
-            start=graph.start,
-            end=graph.end,
-            execution_time=graph.execution_time,
+            start=start,
+            end=end,
+            execution_time=execution_time,
             selected_models=graph.selected_models,
         )
         return UnitResult(status="done")
 
-    snapshot = snapshots[unit.snapshot]
-
     if isinstance(unit, CreateTable):
+        snapshot = snapshots[unit.snapshot]
         if not runtime.snapshot_evaluator.get_snapshots_to_create(
-            [runtime.with_current_intervals(snapshot)], graph.deployability_index
+            _current([snapshot], graph, runtime), graph.deployability_index
         ):
             return UnitResult(status="already_done")
         runtime.snapshot_evaluator.create_snapshot(
             snapshot=snapshot,
             snapshots=by_name,
             deployability_index=graph.deployability_index,
-            allow_destructive_snapshots=set(),
-            allow_additive_snapshots=set(),
+            allow_destructive_snapshots=graph.allow_destructive_models,
+            allow_additive_snapshots=graph.allow_additive_models,
         )
         return UnitResult(status="done")
 
-    assert isinstance(unit, EvaluateSnapshot)
+    if isinstance(unit, EvaluateSnapshot):
+        return _evaluate(unit, snapshots, graph, runtime)
+
+    assert plan is not None, f"{unit.kind} units belong to plans"
+    _execute_plan_unit(unit, plan, snapshots, graph, runtime)
+    return UnitResult(status="done")
+
+
+def _execute_plan_unit(
+    unit: WorkUnit,
+    plan: EvaluatablePlan,
+    snapshots: t.Dict[SnapshotId, Snapshot],
+    graph: WorkGraph,
+    runtime: Runtime,
+) -> None:
+    state = runtime.state_sync
+    evaluator = runtime.snapshot_evaluator
+
+    if isinstance(unit, PushSnapshots):
+        state.push_snapshots(plan.new_snapshots)
+        analytics.collector.on_snapshots_created(
+            new_snapshots=plan.new_snapshots, plan_id=plan.plan_id
+        )
+        if unit.intervals:
+            state.add_snapshots_intervals(unit.intervals)
+
+    elif isinstance(unit, CreateSchemas):
+        try:
+            evaluator.create_physical_schemas(
+                [snapshots[s] for s in unit.snapshots], graph.deployability_index
+            )
+        except Exception as ex:
+            raise PlanError("Plan application failed.") from ex
+
+    elif isinstance(unit, UpdatePhysicalLayer):
+        _update_physical_layer(unit, plan, snapshots, graph, runtime)
+
+    elif isinstance(unit, AuditSnapshots):
+        if not unit.snapshots:
+            return
+        completion_status = runtime.scheduler([snapshots[s] for s in unit.snapshots]).audit(
+            plan.environment,
+            plan.start,
+            plan.end,
+            execution_time=plan.execution_time,
+            end_bounded=plan.end_bounded,
+            start_override_per_model=plan.start_override_per_model,
+            end_override_per_model=plan.end_override_per_model,
+        )
+        if completion_status.is_failure:
+            raise PlanError("Plan application failed.")
+
+    elif isinstance(unit, ClearRestatedIntervals):
+        _clear_restated_intervals(plan, snapshots, runtime)
+
+    elif isinstance(unit, UpdateEnvironmentRecord):
+        state.promote(
+            plan.environment,
+            no_gaps_snapshot_names=unit.no_gaps_snapshot_names,
+            environment_statements=plan.environment_statements,
+        )
+
+    elif isinstance(unit, MigrateSchemas):
+        try:
+            evaluator.migrate(
+                _current([snapshots[s] for s in unit.snapshots], graph, runtime),
+                snapshots,
+                allow_destructive_snapshots=graph.allow_destructive_models,
+                allow_additive_snapshots=graph.allow_additive_models,
+                deployability_index=graph.deployability_index,
+            )
+        except NodeExecutionFailedError as ex:
+            raise PlanError(str(ex.__cause__) if ex.__cause__ else str(ex))
+
+    elif isinstance(unit, Unpause):
+        state.unpause_snapshots(set(unit.snapshots), plan.end)
+
+    elif isinstance(unit, UpdateViews):
+        _update_views(unit, plan, snapshots, graph, runtime)
+
+    elif isinstance(unit, FinalizeEnvironment):
+        state.finalize(plan.environment)
+
+    else:
+        raise PlanError(f"Unexpected unit kind: {unit.kind}")
+
+
+def _update_physical_layer(
+    unit: UpdatePhysicalLayer,
+    plan: EvaluatablePlan,
+    snapshots: t.Dict[SnapshotId, Snapshot],
+    graph: WorkGraph,
+    runtime: Runtime,
+) -> None:
+    console = runtime.console
+    skip_message = "" if plan.restatements else "\nSKIP: No physical layer updates to perform"
+    if not unit.snapshots:
+        console.log_success(skip_message)
+        return
+
+    completion_status = None
+    progress_stopped = False
+    try:
+        completion_status = runtime.snapshot_evaluator.create(
+            _current([snapshots[s] for s in unit.snapshots], graph, runtime),
+            snapshots,
+            allow_destructive_snapshots=graph.allow_destructive_models,
+            allow_additive_snapshots=graph.allow_additive_models,
+            deployability_index=graph.deployability_index,
+            on_start=lambda x: console.start_creation_progress(
+                x, plan.environment, runtime.default_catalog
+            ),
+            on_complete=console.update_creation_progress,
+        )
+        if completion_status.is_nothing_to_do:
+            console.log_success(skip_message)
+            return
+    except SnapshotCreationFailedError as ex:
+        console.stop_creation_progress(success=False)
+        progress_stopped = True
+        for error in ex.errors:
+            logger.info(str(error), exc_info=error)
+        console.log_skipped_models({s.name for s in ex.skipped})
+        console.log_failed_models(ex.errors)
+        raise PlanError("Plan application failed.")
+    finally:
+        if not progress_stopped:
+            console.stop_creation_progress(
+                success=completion_status is not None and completion_status.is_success
+            )
+
+
+def _clear_restated_intervals(
+    plan: EvaluatablePlan, snapshots: t.Dict[SnapshotId, Snapshot], runtime: Runtime
+) -> None:
+    """Clears intervals restated in prod from every other environment's snapshots.
+
+    Reads state as it is now rather than when the plan was compiled, so environments
+    created while the restatement ran also have their intervals cleared. Models that got a
+    new version in this environment while they were being restated keep their intervals,
+    and the plan fails so the user can decide whether to restate again.
+    """
+    state = runtime.state_sync
+    intervals_to_clear = identify_restatement_intervals_across_snapshot_versions(
+        state_reader=state,
+        prod_restatements=plan.restatements,
+        disable_restatement_models=plan.disabled_restatement_models,
+        loaded_snapshots=snapshots,
+        current_ts=to_timestamp(plan.execution_time or now()),
+    )
+    if not intervals_to_clear:
+        return
+
+    by_name = {s.name: s for s in snapshots.values()}
+    deployed_during_restatement: t.Dict[str, t.Tuple[SnapshotTableInfo, SnapshotTableInfo]] = {}
+    if deployed_env := state.get_environment(plan.environment.name):
+        promoted_by_name = {s.name: s for s in deployed_env.snapshots}
+        for name in plan.restatements:
+            restated = by_name[name].table_info
+            current = promoted_by_name.get(name)
+            if current and current.version != restated.version:
+                deployed_during_restatement[name] = (restated, current.table_info)
+
+    filtered = [
+        (s.snapshot, s.interval)
+        for s in intervals_to_clear.values()
+        if s.snapshot.name not in deployed_during_restatement
+    ]
+    if filtered:
+        state.remove_intervals(snapshot_intervals=filtered, remove_shared_versions=plan.is_prod)
+
+    if deployed_env and deployed_during_restatement:
+        runtime.console.log_models_updated_during_restatement(
+            list(deployed_during_restatement.values()),
+            plan.environment.naming_info,
+            runtime.default_catalog,
+        )
+        raise ConflictingPlanError(
+            f"Another plan ({deployed_env.summary.plan_id}) deployed new versions of {len(deployed_during_restatement)} models in the target environment '{plan.environment.name}' while they were being restated by this plan.\n"
+            "Please re-apply your plan if these new versions should be restated."
+        )
+
+
+def _update_views(
+    unit: UpdateViews,
+    plan: EvaluatablePlan,
+    snapshots: t.Dict[SnapshotId, Snapshot],
+    graph: WorkGraph,
+    runtime: Runtime,
+) -> None:
+    console = runtime.console
+    evaluator = runtime.snapshot_evaluator
+    # Demoted snapshots may belong to the previous environment record only.
+    all_snapshots = {
+        **runtime.snapshots(
+            [s.snapshot_id for s in unit.demoted if s.snapshot_id not in snapshots]
+        ),
+        **snapshots,
+    }
+
+    def table_mapping(naming_info: t.Any) -> t.Dict[str, str]:
+        return to_view_mapping(
+            all_snapshots.values(),
+            naming_info,
+            default_catalog=runtime.default_catalog,
+            dialect=evaluator.adapter.dialect,
+        )
+
+    naming_info = plan.environment.naming_info
+    console.start_promotion_progress(
+        unit.promoted + unit.demoted, naming_info, runtime.default_catalog
+    )
+    completed = False
+    try:
+        evaluator.promote(
+            [all_snapshots[s.snapshot_id] for s in unit.promoted],
+            start=plan.start,
+            end=plan.end,
+            execution_time=plan.execution_time or now(),
+            snapshots=all_snapshots,
+            table_mapping=table_mapping(naming_info),
+            environment_naming_info=naming_info,
+            deployability_index=graph.deployability_index,
+            on_complete=lambda s: console.update_promotion_progress(s, True),
+        )
+        if unit.demoted_naming_info:
+            evaluator.demote(
+                [all_snapshots[s.snapshot_id] for s in unit.demoted],
+                unit.demoted_naming_info,
+                table_mapping=table_mapping(unit.demoted_naming_info),
+                deployability_index=graph.deployability_index,
+                on_complete=lambda s: console.update_promotion_progress(s, False),
+            )
+        completed = True
+    finally:
+        console.stop_promotion_progress(success=completed)
+
+
+def _evaluate(
+    unit: EvaluateSnapshot,
+    snapshots: t.Dict[SnapshotId, Snapshot],
+    graph: WorkGraph,
+    runtime: Runtime,
+) -> UnitResult:
+    snapshot = snapshots[unit.snapshot]
     scheduler = runtime.scheduler(snapshots.values())
-    current = runtime.with_current_intervals(snapshot)
+    current = _current([snapshot], graph, runtime)[0]
+    # Pending restatements are stored next to filled intervals and still count as missing.
+    current.apply_pending_restatement_intervals()
     ran = False
     for batch in unit.batches:
         if _is_recorded(current, batch.interval, graph):
@@ -104,7 +395,16 @@ def _execute(unit: WorkUnit, graph: WorkGraph, runtime: Runtime) -> UnitResult:
         audit_results: t.List[AuditResult] = []
         duration_ms: t.Optional[int] = None
         try:
-            audit_results = _evaluate_batch(scheduler, snapshot, unit, batch, graph)
+            with action(
+                "model",
+                "evaluate",
+                snapshot=snapshot,
+                interval=batch.interval,
+                batch_index=batch.index,
+                execution_time=graph.execution_time,
+                audit_only=False,
+            ):
+                audit_results = _evaluate_batch(scheduler, current, unit, batch, graph)
             duration_ms = now_timestamp() - started_ts
         finally:
             failed_audits = sum(1 for r in audit_results if r.count)
@@ -140,15 +440,32 @@ def _evaluate_batch(
         execution_time=graph.execution_time,
         deployability_index=graph.deployability_index,
         batch_index=batch.index,
+        allow_destructive_snapshots=graph.allow_destructive_models,
+        allow_additive_snapshots=graph.allow_additive_models,
         # Later batches run after the first one created the table.
         target_table_exists=True if batch.index > 0 else unit.table_exists,
         selected_models=graph.selected_models,
     )
 
 
+def _current(snapshots: t.List[Snapshot], graph: WorkGraph, runtime: Runtime) -> t.List[Snapshot]:
+    """Copies with the intervals recorded in state, minus those the graph evaluates again.
+
+    A plan treats restated intervals, and every interval of a snapshot it rebuilds, as
+    missing even though state records them.
+    """
+    current = runtime.current_intervals(snapshots)
+    rebuilt = set(graph.rebuilt_snapshots)
+    for snapshot in current:
+        if snapshot.snapshot_id in rebuilt:
+            snapshot.intervals = []
+        for snapshot_id, interval in graph.restated_intervals:
+            if snapshot_id == snapshot.snapshot_id:
+                snapshot.remove_interval(interval)
+    return current
+
+
 def _is_recorded(snapshot: Snapshot, interval: Interval, graph: WorkGraph) -> bool:
-    # Pending restatements are stored next to filled intervals and still count as missing.
-    snapshot.apply_pending_restatement_intervals()
     recorded: t.List[Interval] = (
         snapshot.intervals
         if graph.deployability_index.is_deployable(snapshot)

@@ -234,6 +234,10 @@ class PlanStagesBuilder:
     ):
         self.state_reader = state_reader
         self.default_catalog = default_catalog
+        self.rebuilt_snapshot_ids: t.Set[SnapshotId] = set()
+        """Snapshots whose intervals the last `build` cleared because they need a full rebuild."""
+        self.deployability_index = DeployabilityIndex.all_deployable()
+        """The deployability index the last `build` used for its stages."""
 
     def build(self, plan: EvaluatablePlan) -> t.List[PlanStage]:
         """Builds the plan stages for the given plan.
@@ -246,6 +250,7 @@ class PlanStagesBuilder:
         Returns:
             A list of plan stages.
         """
+        self.rebuilt_snapshot_ids = set()
         new_snapshots = {s.snapshot_id: s for s in plan.new_snapshots}
         stored_snapshots = self.state_reader.get_snapshots(plan.environment.snapshots)
         snapshots = {**new_snapshots, **stored_snapshots}
@@ -298,6 +303,7 @@ class PlanStagesBuilder:
                 and snapshots[s_id].supports_schema_migration_in_prod
             ]
 
+        self.deployability_index = deployability_index
         snapshots_to_intervals = self._missing_intervals(
             plan, snapshots_by_name, deployability_index
         )
@@ -699,6 +705,7 @@ class PlanStagesBuilder:
                         # If the difference between 2 snapshots requires a full rebuild,
                         # then clear the intervals for the new snapshot.
                         new.intervals = []
+                        self.rebuilt_snapshot_ids.add(new.snapshot_id)
 
         for new_snapshot in plan.new_snapshots:
             if new_snapshot.is_forward_only:

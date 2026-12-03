@@ -299,7 +299,7 @@ def test_plan_and_scheduler_registration(mocker, make_snapshot, workers, registr
     from sqlmesh.core.environment import EnvironmentNamingInfo
     from sqlmesh.core.model import SqlModel, FullKind
     from sqlmesh.core.plan.evaluator import BuiltInPlanEvaluator
-    from sqlmesh.core.plan import stages
+    from sqlmesh.core.runner import units as runner_units
     from sqlmesh.core.scheduler import Scheduler
     from sqlmesh.core.snapshot import DeployabilityIndex, SnapshotChangeCategory
     from sqlmesh.utils.date import to_timestamp
@@ -334,8 +334,18 @@ def test_plan_and_scheduler_registration(mocker, make_snapshot, workers, registr
     evaluator = BuiltInPlanEvaluator(
         mocker.MagicMock(), native, mocker.Mock(), None, console=console
     )
-    stage = stages.BeforeAllStage(statements=[], all_snapshots=[])
-    mocker.patch("sqlmesh.core.plan.evaluator.stages.build_plan_stages", return_value=[stage])
+    unit = runner_units.EnvironmentStatements(id="before_all", stage="before_all")
+    graph = runner_units.WorkGraph(
+        origin=runner_units.Origin(kind="plan", id="observed-plan", environment="prod"),
+        naming_info=EnvironmentNamingInfo(),
+        deployability_index=DeployabilityIndex.all_deployable(),
+        snapshot_ids=[],
+        execution_time=0,
+        units={unit.id: unit},
+        upstream={unit.id: []},
+        phases=[runner_units.Phase(name="BeforeAllStage", units=[unit.id])],
+    )
+    mocker.patch("sqlmesh.core.runner.local.compile_plan", return_value=graph)
     mocker.patch("sqlmesh.core.plan.evaluator.analytics.collector")
 
     def run_scheduler(*args):
@@ -351,8 +361,9 @@ def test_plan_and_scheduler_registration(mocker, make_snapshot, workers, registr
             assert not errors and not skipped
         finally:
             consumer.reset(token)
+        return runner_units.UnitResult(status="done")
 
-    mocker.patch.object(evaluator, "visit_before_all_stage", side_effect=run_scheduler)
+    mocker.patch("sqlmesh.core.runner.local.execute", side_effect=run_scheduler)
     scope = (
         observer_scope(observer if registration == "explicit" else None)
         if registration in ("explicit", "disabled")

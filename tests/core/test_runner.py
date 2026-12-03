@@ -134,3 +134,41 @@ def test_runtime_from_config_runs_without_project_files(
         assert row and row[0] > 0
     finally:
         runtime.close()
+
+
+def test_plan_graph_applies_after_a_round_trip(init_and_plan_context: t.Callable, monkeypatch):
+    import random
+
+    from sqlmesh.core.runner import compile_plan, execute
+
+    # See test_local_runner_matches_built_in_run: sushi.raw_marketing depends on unit order.
+    monkeypatch.setattr(random, "randint", lambda a, b: a)
+    monkeypatch.setattr(random, "sample", lambda population, k: list(population)[:k])
+
+    applied, plan = init_and_plan_context("examples/sushi")
+    applied.apply(plan)
+    expected = _outcome(applied)
+    assert any(intervals for intervals, _ in expected.values())
+
+    context, plan = init_and_plan_context("examples/sushi")
+    runtime = Runtime.from_context(context)
+    evaluatable = plan.to_evaluatable()
+    runtime.put_plan(evaluatable)
+    graph = WorkGraph.parse_raw(compile_plan(evaluatable, runtime).json())
+    assert [p.name for p in graph.phases][-2:] == [
+        "VirtualLayerUpdateStage",
+        "FinalizeEnvironmentStage",
+    ]
+
+    # A runner walks the graph in any order its edges allow; this one walks it in reverse
+    # insertion order among ready units.
+    walker = graph.walker()
+    while not walker.done:
+        unit_id = sorted(walker.ready())[-1]
+        walker.start(unit_id)
+        execute(graph.units[unit_id], graph, runtime).raise_for_status()
+        walker.finish(unit_id)
+
+    assert _outcome(context) == expected
+    env = context.state_sync.get_environment("prod")
+    assert env and env.finalized_ts
