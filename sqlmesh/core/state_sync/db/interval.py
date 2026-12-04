@@ -240,19 +240,26 @@ class IntervalState:
                 )
 
         # Make sure that all pending restatement intervals are recorded last
-        for snapshot in snapshots:
+        markers = [s for s in snapshots if s.pending_restatement_intervals]
+        # A new marker must apply over every interval already recorded. Rows are ordered by
+        # created_ts on read, so stamp it after the newest row of its version, in case the
+        # writer's clock is behind the clock that wrote that row.
+        newest = {} if is_compacted else self._newest_created_ts(markers)
+        for snapshot in markers:
+            created_ts = max(now_timestamp(), newest.get(snapshot.name_version, -1) + 1)
             for start_ts, end_ts in snapshot.pending_restatement_intervals:
-                new_intervals.append(
-                    _interval_to_df(
-                        snapshot,
-                        start_ts,
-                        end_ts,
-                        is_dev=False,
-                        is_compacted=is_compacted,
-                        is_pending_restatement=True,
-                        last_altered_ts=snapshot.last_altered_ts,
-                    )
+                row = _interval_to_df(
+                    snapshot,
+                    start_ts,
+                    end_ts,
+                    is_dev=False,
+                    is_compacted=is_compacted,
+                    is_pending_restatement=True,
+                    last_altered_ts=snapshot.last_altered_ts,
                 )
+                if not is_compacted:
+                    row["created_ts"] = created_ts
+                new_intervals.append(row)
 
         if new_intervals:
             self.engine_adapter.insert_append(
@@ -261,6 +268,56 @@ class IntervalState:
                 target_columns_to_types=self._interval_columns_to_types,
                 track_rows_processed=False,
             )
+
+    def _newest_created_ts(
+        self, snapshots: t.Collection[t.Union[Snapshot, SnapshotIntervals]]
+    ) -> t.Dict[SnapshotNameVersion, int]:
+        if not snapshots:
+            return {}
+        result: t.Dict[SnapshotNameVersion, int] = {}
+        for where in snapshot_name_version_filter(
+            self.engine_adapter,
+            [s.name_version for s in snapshots],
+            batch_size=self.SNAPSHOT_BATCH_SIZE,
+            alias="intervals",
+        ):
+            query = (
+                exp.select(
+                    exp.column("name", table="intervals"),
+                    exp.column("version", table="intervals"),
+                    exp.func("MAX", exp.column("created_ts", table="intervals")),
+                )
+                .from_(exp.to_table(self.intervals_table).as_("intervals"))
+                .where(where)
+                .group_by(
+                    exp.column("name", table="intervals"), exp.column("version", table="intervals")
+                )
+            )
+            for name, version, created_ts in fetchall(self.engine_adapter, query):
+                result[SnapshotNameVersion(name=name, version=version)] = created_ts
+        return result
+
+    def pending_restatements_since(
+        self, name: str, version: str, interval: Interval, since_ts: int
+    ) -> t.List[Interval]:
+        """Pending restatement intervals of `name@version` overlapping `interval`, written at
+        or after `since_ts`."""
+        start, end = interval
+        query = (
+            exp.select("start_ts", "end_ts")
+            .from_(self.intervals_table)
+            .where(
+                exp.and_(
+                    exp.column("name").eq(exp.Literal.string(name)),
+                    exp.column("version").eq(exp.Literal.string(version)),
+                    exp.column("is_pending_restatement"),
+                    exp.LT(this=exp.column("start_ts"), expression=exp.Literal.number(end)),
+                    exp.GT(this=exp.column("end_ts"), expression=exp.Literal.number(start)),
+                    exp.GTE(this=exp.column("created_ts"), expression=exp.Literal.number(since_ts)),
+                )
+            )
+        )
+        return [(s, e) for s, e in fetchall(self.engine_adapter, query)]
 
     def _get_snapshot_intervals(
         self,

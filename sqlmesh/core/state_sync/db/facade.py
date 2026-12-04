@@ -58,6 +58,7 @@ from sqlmesh.core.state_sync.common import (
     ExpiredBatchRange,
 )
 from sqlmesh.core.state_sync.db.interval import IntervalState
+from sqlmesh.core.state_sync.db.lease import LeaseState
 from sqlmesh.core.state_sync.db.environment import EnvironmentState
 from sqlmesh.core.state_sync.db.snapshot import SnapshotState
 from sqlmesh.core.state_sync.db.version import VersionState
@@ -95,6 +96,7 @@ class EngineAdapterStateSync(StateSync):
         self.environment_state = EnvironmentState(engine_adapter, schema=schema)
         self.snapshot_state = SnapshotState(engine_adapter, schema=schema, cache_dir=cache_dir)
         self.version_state = VersionState(engine_adapter, schema=schema)
+        self.lease_state = LeaseState(engine_adapter, schema=schema)
         self.migrator = StateMigrator(
             engine_adapter,
             version_state=self.version_state,
@@ -321,6 +323,8 @@ class EngineAdapterStateSync(StateSync):
             self.environment_state.environments_table,
             self.environment_state.environment_statements_table,
             self.interval_state.intervals_table,
+            self.lease_state.leases_table,
+            self.lease_state.keys_table,
             self.version_state.versions_table,
         ):
             self.engine_adapter.drop_table(table)
@@ -435,6 +439,11 @@ class EngineAdapterStateSync(StateSync):
 
     def refresh_snapshot_intervals(self, snapshots: t.Collection[Snapshot]) -> t.List[Snapshot]:
         return self.interval_state.refresh_snapshot_intervals(snapshots)
+
+    def pending_restatements_since(
+        self, name: str, version: str, interval: Interval, since_ts: int
+    ) -> t.List[Interval]:
+        return self.interval_state.pending_restatements_since(name, version, interval, since_ts)
 
     def max_interval_end_per_model(
         self,

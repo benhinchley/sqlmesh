@@ -4501,3 +4501,36 @@ def test_migrate_patch_bump_preserves_schema_version(
     versions = state_sync.get_versions(validate=False)
     assert versions.schema_version == stale_schema_version
     assert versions.sqlglot_version == SQLGLOT_VERSION
+
+
+def test_pending_restatement_applies_over_fills_from_a_later_clock(
+    state_sync: EngineAdapterStateSync, make_snapshot: t.Callable
+) -> None:
+    import time_machine
+
+    snapshot = make_snapshot(SqlModel(name="a", cron="@daily", query=parse_one("select 1, ds")))
+    snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+    state_sync.push_snapshots([snapshot])
+
+    # The interval was recorded by a process whose clock is ahead of the one marking it.
+    with time_machine.travel("2023-01-10 00:01:00 UTC"):
+        state_sync.add_interval(snapshot, "2023-01-01", "2023-01-01")
+    with time_machine.travel("2023-01-10 00:00:00 UTC"):
+        state_sync.add_snapshots_intervals(
+            [
+                SnapshotIntervals(
+                    name=snapshot.name,
+                    identifier=None,
+                    version=snapshot.version,
+                    dev_version=None,
+                    pending_restatement_intervals=[
+                        (to_timestamp("2023-01-01"), to_timestamp("2023-01-02"))
+                    ],
+                )
+            ]
+        )
+
+    snapshot = state_sync.get_snapshots([snapshot.snapshot_id])[snapshot.snapshot_id]
+    assert snapshot.pending_restatement_intervals == [
+        (to_timestamp("2023-01-01"), to_timestamp("2023-01-02"))
+    ]

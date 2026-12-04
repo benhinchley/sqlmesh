@@ -309,3 +309,4 @@ def test_claim_is_dropped_when_another_holder_fills_the_interval(
 
     # The claim went with it: new runs are not blocked until it expires.
     assert runtime.leases.acquire(key, interval, "third", priority=False, ttl_s=60)
+

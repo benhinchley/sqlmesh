@@ -19,7 +19,7 @@ from sqlmesh.core.console import Console, get_console
 from sqlmesh.core.environment import Environment
 from sqlmesh.core.notification_target import NotificationTargetManager
 from sqlmesh.core.plan.definition import EvaluatablePlan
-from sqlmesh.core.runner.leases import InMemoryLeaseStore, LeaseStore
+from sqlmesh.core.runner.leases import InMemoryLeaseStore, LeaseStore, StateLeaseStore
 from sqlmesh.core.scheduler import Scheduler
 from sqlmesh.core.snapshot import Snapshot, SnapshotEvaluator, SnapshotId
 from sqlmesh.core.state_sync import StateSync
@@ -52,8 +52,9 @@ class Runtime:
     console: Console = field(default_factory=get_console)
     notification_target_manager: t.Optional[NotificationTargetManager] = None
     concurrent_tasks: int = 1
-    leases: LeaseStore = field(default_factory=InMemoryLeaseStore)
-    """Pass one store to every runtime whose runs and plans may overlap."""
+    lease_store: t.Optional[LeaseStore] = None
+    """Defaults to leases kept in the state database when the state sync supports it, so
+    every runtime on the same state shares them; otherwise to leases in this process."""
     lease_ttl_s: float = 3600.0
     """Workers for the parts of SQLMesh that still run their own pool, such as audits."""
 
@@ -178,3 +179,16 @@ class Runtime:
         self._state_lock = threading.RLock()
         self._snapshots: t.Dict[t.FrozenSet[SnapshotId], t.Dict[SnapshotId, Snapshot]] = {}
         self._plans: t.Dict[str, EvaluatablePlan] = {}
+        if self.lease_store is None:
+            from sqlmesh.core.state_sync.db.facade import EngineAdapterStateSync
+
+            self.lease_store = (
+                StateLeaseStore(self.state_sync)
+                if isinstance(self.state_sync, EngineAdapterStateSync)
+                else InMemoryLeaseStore()
+            )
+
+    @property
+    def leases(self) -> LeaseStore:
+        assert self.lease_store is not None
+        return self.lease_store

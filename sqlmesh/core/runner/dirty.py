@@ -4,13 +4,15 @@
 A dirty interval is stored as a pending restatement marker: the filled interval stays
 recorded, and readers that apply the marker see a gap. Recording the interval again
 clears the marker. Auto-restatement writes markers this way too.
+
+A marker written while a lease on the interval is running survives it: the lease's
+holder writes it again when it records the interval (`LeaseStore.record_and_release`).
 """
 
 from __future__ import annotations
 
 import typing as t
 
-from sqlmesh.core.runner.leases import lease_key
 from sqlmesh.core.runner.runtime import Runtime
 from sqlmesh.core.snapshot import Snapshot, SnapshotId, SnapshotIntervals, dirty_intervals
 from sqlmesh.core.snapshot.definition import Interval
@@ -29,8 +31,7 @@ def mark_dirty(
     data. `snapshots` must include every downstream snapshot to mark. Returns what was marked.
     """
     marked = dirty_intervals(snapshots, intervals, execution_time or now_timestamp())
-    write_dirty_markers(
-        runtime,
+    runtime.state_sync.add_snapshots_intervals(
         [
             SnapshotIntervals(
                 name=snapshots[s_id].name,
@@ -40,22 +41,6 @@ def mark_dirty(
                 pending_restatement_intervals=[interval],
             )
             for s_id, interval in marked.items()
-        ],
-        snapshots.values(),
+        ]
     )
     return marked
-
-
-def write_dirty_markers(
-    runtime: Runtime,
-    markers: t.List[SnapshotIntervals],
-    snapshots: t.Iterable[Snapshot],
-) -> None:
-    """Writes pending restatement markers, invalidating running leases on them first."""
-    by_name_version = {s.name_version: s for s in snapshots}
-    for marker in markers:
-        snapshot = by_name_version[marker.name_version]
-        for interval in marker.pending_restatement_intervals:
-            runtime.leases.invalidate(lease_key(snapshot), interval)
-    if markers:
-        runtime.state_sync.add_snapshots_intervals(markers)

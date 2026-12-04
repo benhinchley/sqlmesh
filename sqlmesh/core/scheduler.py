@@ -205,6 +205,7 @@ class Scheduler:
         allow_destructive_snapshots: t.Optional[t.Set[str]] = None,
         allow_additive_snapshots: t.Optional[t.Set[str]] = None,
         target_table_exists: t.Optional[bool] = None,
+        record_interval: bool = True,
         **kwargs: t.Any,
     ) -> t.List[AuditResult]:
         """Evaluate a snapshot and add the processed interval to the state sync.
@@ -220,6 +221,8 @@ class Scheduler:
             batch_index: If the snapshot is part of a batch of related snapshots; which index in the batch is it
             auto_restatement_enabled: Whether to enable auto restatements.
             target_table_exists: Whether the target table exists. If None, the table will be checked for existence.
+            record_interval: Whether to record the interval in state. Callers that record it
+                themselves, together with releasing a lease, pass False.
             kwargs: Additional kwargs to pass to the renderer.
 
         Returns:
@@ -256,9 +259,10 @@ class Scheduler:
             **kwargs,
         )
 
-        self.state_sync.add_interval(
-            snapshot, start, end, is_dev=not is_deployable, last_altered_ts=now_timestamp()
-        )
+        if record_interval:
+            self.state_sync.add_interval(
+                snapshot, start, end, is_dev=not is_deployable, last_altered_ts=now_timestamp()
+            )
         return audit_results
 
     def run(

@@ -13,7 +13,6 @@ from sqlmesh.core.macros import RuntimeStage
 from sqlmesh.core.model.definition import AuditResult
 from sqlmesh.core.plan.common import identify_restatement_intervals_across_snapshot_versions
 from sqlmesh.core.plan.definition import EvaluatablePlan
-from sqlmesh.core.runner.dirty import write_dirty_markers
 from sqlmesh.core.runner.leases import lease_key
 from sqlmesh.core.runner.runtime import Runtime
 from sqlmesh.core.runner.units import (
@@ -89,7 +88,8 @@ def graph_snapshots(graph: WorkGraph, runtime: Runtime) -> t.Dict[SnapshotId, Sn
 def _execute(unit: WorkUnit, graph: WorkGraph, runtime: Runtime) -> UnitResult:
     state = runtime.state_sync
     if isinstance(unit, RecordAutoRestatements):
-        write_dirty_markers(runtime, unit.intervals, graph_snapshots(graph, runtime).values())
+        if unit.intervals:
+            state.add_snapshots_intervals(unit.intervals)
         state.update_auto_restatements(dict(unit.next_auto_restatement_ts))
         return UnitResult(status="done")
 
@@ -408,32 +408,45 @@ def _evaluate(
             ttl_s=runtime.lease_ttl_s,
         ):
             return UnitResult(status="held_elsewhere")
+        recorded = False
         try:
             # Another holder may have recorded the interval before this lease was granted.
             current = _evaluation_view(snapshot, graph, runtime)
             if _is_recorded(current, batch.interval, graph):
                 continue
             _run_batch(scheduler, snapshot, current, unit, batch, graph, runtime)
+            # Recording the interval and ending the lease are one write, so no other holder
+            # sees the interval free before it is recorded. A dirty marker added while the
+            # batch ran is written again, because the batch may have read older data.
+            runtime.leases.record_and_release(
+                key,
+                batch.interval,
+                holder,
+                _filled(snapshot, batch.interval, is_deployable),
+                runtime.state_sync,
+            )
+            recorded = True
             ran = True
         finally:
-            invalidated = runtime.leases.release(key, batch.interval, holder)
-        if invalidated and is_deployable:
-            # The batch may have read data from before the change that marked it dirty, and
-            # recording it cleared the marker, so mark it again.
-            write_dirty_markers(
-                runtime,
-                [
-                    SnapshotIntervals(
-                        name=snapshot.name,
-                        identifier=None,
-                        version=snapshot.version,
-                        dev_version=None,
-                        pending_restatement_intervals=invalidated,
-                    )
-                ],
-                [snapshot],
-            )
+            if not recorded:
+                runtime.leases.release(key, batch.interval, holder)
     return UnitResult(status="done" if ran else "already_done")
+
+
+def _filled(snapshot: Snapshot, interval: Interval, is_deployable: bool) -> SnapshotIntervals:
+    """What recording `interval` as filled writes, as `StateSync.add_interval` would."""
+    start, end = snapshot.inclusive_exclusive(*interval, strict=False, expand=False)
+    filled = [(start, end)]
+    return SnapshotIntervals(
+        name=snapshot.name,
+        identifier=snapshot.identifier,
+        version=snapshot.version,
+        dev_version=snapshot.dev_version,
+        intervals=filled if is_deployable else [],
+        dev_intervals=[] if is_deployable else filled,
+        last_altered_ts=now_timestamp() if is_deployable else None,
+        dev_last_altered_ts=None if is_deployable else now_timestamp(),
+    )
 
 
 def _run_batch(
@@ -498,6 +511,7 @@ def _evaluate_batch(
         # Later batches run after the first one created the table.
         target_table_exists=True if batch.index > 0 else unit.table_exists,
         selected_models=graph.selected_models,
+        record_interval=False,
     )
 
 

@@ -130,6 +130,13 @@ class StateReader(abc.ABC):
             The updated snapshots.
         """
 
+    def pending_restatements_since(
+        self, name: str, version: str, interval: Interval, since_ts: int
+    ) -> t.List[Interval]:
+        """Pending restatement intervals of `name@version` that overlap `interval` and were
+        written at or after `since_ts`. State syncs that cannot tell return none."""
+        return []
+
     @abc.abstractmethod
     def nodes_exist(self, names: t.Iterable[str], exclude_external: bool = False) -> t.Set[str]:
         """Returns the node names that exist in the state sync.
@@ -557,5 +564,5 @@ def _create_delegate_method(name: str) -> t.Callable:
 
 
 DelegatingStateSync.__abstractmethods__ = frozenset()
-for name in StateSync.__abstractmethods__:
+for name in {*StateSync.__abstractmethods__, "pending_restatements_since"}:
     setattr(DelegatingStateSync, name, _create_delegate_method(name))
