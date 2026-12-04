@@ -25,6 +25,7 @@ from sqlmesh.core.runner.units import (
     EnvironmentStatements,
     EvaluateSnapshot,
     FinalizeEnvironment,
+    MarkRestatementsDirty,
     MigrateSchemas,
     Origin,
     Phase,
@@ -46,6 +47,7 @@ from sqlmesh.core.scheduler import (
     SchedulingUnit,
     SnapshotToIntervals,
 )
+from sqlmesh.core.snapshot.definition import Interval, SnapshotTableInfo
 from sqlmesh.core.snapshot import (
     DeployabilityIndex,
     Snapshot,
@@ -261,16 +263,34 @@ def compile_plan(plan: EvaluatablePlan, runtime: Runtime) -> WorkGraph:
         allow_destructive_models=plan.allow_destructive_models,
         allow_additive_models=plan.allow_additive_models,
         rebuilt_snapshots=list(builder.rebuilt_snapshot_ids),
-        restated_intervals=[
-            (by_name[name].snapshot_id, interval) for name, interval in plan.restatements.items()
-        ],
     )
+    restated = {by_name[name]: interval for name, interval in plan.restatements.items()}
+    # Prod restatements go through dirty markers in state, like auto-restatement and late
+    # data. Dev restatements only touch dev tables nothing else fills, so they stay in memory.
+    marks_dirty = plan.is_prod and bool(restated)
+    if not marks_dirty:
+        graph.restated_intervals = [(s.snapshot_id, i) for s, i in restated.items()]
+
+    phases: t.List[t.Union[stages.PlanStage, _MarkDirty]] = list(plan_stages)
+    if marks_dirty:
+        # Marked right before the first backfill: after snapshots are pushed and tables
+        # exist, so a run that picks up a marker can evaluate it.
+        first_backfill = next(
+            i for i, st in enumerate(phases) if isinstance(st, stages.BackfillStage)
+        )
+        phases.insert(first_backfill, _MarkDirty(restated))
 
     previous: t.List[str] = []
-    for index, stage in enumerate(plan_stages):
-        name = type(stage).__name__
+    for index, stage in enumerate(phases):
+        name = "MarkRestatementsDirty" if isinstance(stage, _MarkDirty) else type(stage).__name__
         before = set(graph.units)
-        if isinstance(stage, stages.BackfillStage) and stage.snapshot_to_intervals:
+        if isinstance(stage, _MarkDirty):
+            unit: WorkUnit = MarkRestatementsDirty(
+                id=f"{index}:mark_restatements_dirty", intervals=stage.markers()
+            )
+            graph.units[unit.id] = unit
+            graph.upstream[unit.id] = list(previous)
+        elif isinstance(stage, stages.BackfillStage) and stage.snapshot_to_intervals:
             scheduler = runtime.scheduler(stage.all_snapshots.values())
             candidates = [scheduler.snapshots[s] for s in stage.selected_snapshot_ids] or list(
                 stage.snapshot_to_intervals
@@ -296,6 +316,25 @@ def compile_plan(plan: EvaluatablePlan, runtime: Runtime) -> WorkGraph:
             previous = [u for u in unit_ids if u not in waited_on]
 
     return graph
+
+
+class _MarkDirty:
+    """Compile-time placeholder for the phase that writes a prod plan's dirty markers."""
+
+    def __init__(self, restated: t.Dict[SnapshotTableInfo, Interval]):
+        self.restated = restated
+
+    def markers(self) -> t.List[SnapshotIntervals]:
+        return [
+            SnapshotIntervals(
+                name=s.name,
+                identifier=None,
+                version=s.version,
+                dev_version=None,
+                pending_restatement_intervals=[interval],
+            )
+            for s, interval in self.restated.items()
+        ]
 
 
 def _stage_unit(stage: stages.PlanStage, unit_id: str, plan: EvaluatablePlan) -> WorkUnit:

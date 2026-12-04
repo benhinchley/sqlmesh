@@ -102,6 +102,19 @@ class AuditSnapshots(PydanticModel, frozen=True):
     snapshots: t.List[SnapshotId]
 
 
+class MarkRestatementsDirty(PydanticModel, frozen=True):
+    """Marks a prod plan's restated intervals dirty in state before its backfill.
+
+    The intervals stay recorded, so runs that ignore markers still see them filled, and
+    whichever run or plan reaches them first re-fills them with a priority lease. If the
+    plan fails, the markers stay and the next run re-fills the intervals.
+    """
+
+    kind: t.Literal["mark_restatements_dirty"] = "mark_restatements_dirty"
+    id: str
+    intervals: t.List[SnapshotIntervals]
+
+
 class ClearRestatedIntervals(PydanticModel, frozen=True):
     """Clears restated intervals in other environments, using state as it is when it runs."""
 
@@ -151,6 +164,7 @@ WorkUnit = t.Annotated[
         CreateSchemas,
         UpdatePhysicalLayer,
         AuditSnapshots,
+        MarkRestatementsDirty,
         ClearRestatedIntervals,
         UpdateEnvironmentRecord,
         MigrateSchemas,
@@ -190,7 +204,8 @@ class WorkGraph(PydanticModel):
     rebuilt_snapshots: t.List[SnapshotId] = []
     """Snapshots evaluated as if they had no intervals, because they need a full rebuild."""
     restated_intervals: t.List[t.Tuple[SnapshotId, Interval]] = []
-    """Intervals evaluated again even though they are recorded."""
+    """Intervals evaluated again even though they are recorded. Prod plans mark their
+    restatements dirty in state instead, so this is empty for them."""
     units: t.Dict[str, WorkUnit] = {}
     upstream: t.Dict[str, t.List[str]] = {}
     phases: t.List[Phase] = []

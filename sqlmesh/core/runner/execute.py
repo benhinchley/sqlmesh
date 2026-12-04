@@ -24,6 +24,7 @@ from sqlmesh.core.runner.units import (
     EnvironmentStatements,
     EvaluateSnapshot,
     FinalizeEnvironment,
+    MarkRestatementsDirty,
     MigrateSchemas,
     PushSnapshots,
     RecordAutoRestatements,
@@ -195,6 +196,9 @@ def _execute_plan_unit(
         )
         if completion_status.is_failure:
             raise PlanError("Plan application failed.")
+
+    elif isinstance(unit, MarkRestatementsDirty):
+        state.add_snapshots_intervals(unit.intervals)
 
     elif isinstance(unit, ClearRestatedIntervals):
         _clear_restated_intervals(plan, snapshots, runtime)

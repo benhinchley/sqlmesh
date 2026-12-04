@@ -310,3 +310,40 @@ def test_claim_is_dropped_when_another_holder_fills_the_interval(
     # The claim went with it: new runs are not blocked until it expires.
     assert runtime.leases.acquire(key, interval, "third", priority=False, ttl_s=60)
 
+
+def test_failed_restatement_plan_is_finished_by_the_next_run(
+    init_and_plan_context: t.Callable, mocker
+):
+    from sqlmesh.core.snapshot import SnapshotEvaluator
+
+    context = _fixed_date_context(init_and_plan_context)
+    runtime = Runtime.from_context(context)
+    runner = LocalRunner(runtime)
+    assert runner.run(RunRequest(environment="prod", **RUN)) == CompletionStatus.SUCCESS
+    snapshots = runtime.snapshots(
+        compile_run(RunRequest(environment="prod", **RUN), runtime).snapshot_ids
+    )
+    orders = next(s for s in snapshots.values() if s.name.endswith('"orders"'))
+
+    # The restatement plan's backfill fails on its first evaluation.
+    mocker.patch.object(SnapshotEvaluator, "evaluate", side_effect=RuntimeError("warehouse down"))
+    with pytest.raises(Exception):
+        context.plan(
+            "prod",
+            restate_models=["sushi.orders"],
+            start="2022-01-02",
+            end="2022-01-02",
+            execution_time=RUN["execution_time"],
+            auto_apply=True,
+            no_prompts=True,
+            skip_tests=True,
+        )
+    mocker.stopall()
+
+    # The restated intervals are still recorded, but marked dirty, so a plain run re-fills
+    # them instead of the restatement being lost.
+    graph = compile_run(RunRequest(environment="prod", **RUN), runtime)
+    evaluated = {u.snapshot for u in graph.units.values() if isinstance(u, EvaluateSnapshot)}
+    assert orders.snapshot_id in evaluated
+    assert runner.execute_graph(graph) == CompletionStatus.SUCCESS
+    assert not compile_run(RunRequest(environment="prod", **RUN), runtime).has_work
