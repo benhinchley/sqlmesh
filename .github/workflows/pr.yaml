@@ -346,7 +346,8 @@ jobs:
 
   engine-tests-cloud:
     needs: engine-tests-docker
-    if: github.ref == 'refs/heads/main'
+    # Forks have no cloud credentials, so run only in the upstream repository.
+    if: github.ref == 'refs/heads/main' && github.repository == 'TobikoData/sqlmesh'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
