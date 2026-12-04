@@ -4,6 +4,7 @@
 Provisional: these interfaces may change between releases.
 """
 
+from sqlmesh.core.runner.base import Runner as Runner
 from sqlmesh.core.runner.compile import (
     RunRequest as RunRequest,
     compile_plan as compile_plan,

@@ -2821,11 +2821,17 @@ class GenericContext(BaseContext, t.Generic[C]):
                 select_models, no_auto_upstream, snapshots.values()
             )
 
+        from sqlmesh.core.config.scheduler import RunnerConfig
         from sqlmesh.core.runner import LocalRunner, RunRequest, Runtime
 
         runtime = Runtime.from_context(self)
         runtime.snapshot_evaluator = scheduler.snapshot_evaluator
-        completion_status = LocalRunner(runtime, max_workers=self.concurrent_tasks).run(
+        runner = (
+            self._scheduler.create_runner(runtime)
+            if isinstance(self._scheduler, RunnerConfig)
+            else LocalRunner(runtime, max_workers=self.concurrent_tasks)
+        )
+        completion_status = runner.run(
             RunRequest(
                 environment=environment,
                 start=start,

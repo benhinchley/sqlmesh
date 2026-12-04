@@ -11,8 +11,9 @@ At a high level, when a plan is evaluated, SQLMesh will:
 - Backfill data.
 - Promote the snapshots.
 
-`BuiltInPlanEvaluator` compiles the plan into a work graph (`sqlmesh.core.runner.compile_plan`)
-and executes it with `LocalRunner`, the same engine `sqlmesh run` uses.
+`BuiltInPlanEvaluator` hands the plan to a `sqlmesh.core.runner.Runner`, by default `LocalRunner`,
+which compiles it into a work graph (`sqlmesh.core.runner.compile_plan`) and executes it, the same
+engine `sqlmesh run` uses.
 
 Refer to `sqlmesh.core.plan`.
 """
@@ -31,6 +32,9 @@ from sqlmesh.core.scheduler import Scheduler
 from sqlmesh.core.snapshot import Snapshot, SnapshotEvaluator
 from sqlmesh.core.state_sync import StateSync
 from sqlmesh.utils import CorrelationId
+
+if t.TYPE_CHECKING:
+    from sqlmesh.core.runner import Runner, Runtime
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +69,7 @@ class BuiltInPlanEvaluator(PlanEvaluator):
         console: t.Optional[Console] = None,
         concurrent_tasks: int = 1,
         notification_target_manager: t.Optional[NotificationTargetManager] = None,
+        create_runner: t.Optional[t.Callable[["Runtime"], "Runner"]] = None,
     ):
         self.state_sync = state_sync
         self.snapshot_evaluator = snapshot_evaluator
@@ -73,6 +78,7 @@ class BuiltInPlanEvaluator(PlanEvaluator):
         self.console = console or get_console()
         self.concurrent_tasks = concurrent_tasks
         self.notification_target_manager = notification_target_manager
+        self.create_runner = create_runner
 
     def evaluate(
         self,
@@ -103,10 +109,13 @@ class BuiltInPlanEvaluator(PlanEvaluator):
             concurrent_tasks=self.concurrent_tasks,
         )
         try:
+            runner = (
+                self.create_runner(runtime)
+                if self.create_runner
+                else LocalRunner(runtime, max_workers=self.concurrent_tasks)
+            )
             with console_observer_scope(self.console):
-                LocalRunner(runtime, max_workers=self.concurrent_tasks).apply(
-                    plan, circuit_breaker=circuit_breaker
-                )
+                runner.apply(plan, circuit_breaker=circuit_breaker)
         except Exception as e:
             analytics.collector.on_plan_apply_end(plan_id=plan.plan_id, error=e)
             raise

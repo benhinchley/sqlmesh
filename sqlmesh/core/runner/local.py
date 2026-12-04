@@ -9,6 +9,7 @@ import typing as t
 
 from sqlmesh.core.execution_observation import action, execution_context_factory
 from sqlmesh.core.plan.definition import EvaluatablePlan
+from sqlmesh.core.runner.base import Runner
 from sqlmesh.core.runner.compile import RunRequest, compile_plan, compile_run
 from sqlmesh.core.runner.execute import execute, graph_snapshots
 from sqlmesh.core.runner.runtime import Runtime
@@ -34,7 +35,7 @@ class UnitFailedError(SQLMeshError):
         super().__init__(result.error or result.status)
 
 
-class LocalRunner:
+class LocalRunner(Runner):
     def __init__(self, runtime: Runtime, max_workers: int = 1, lease_poll_s: float = 1.0):
         self.runtime = runtime
         self.max_workers = max_workers

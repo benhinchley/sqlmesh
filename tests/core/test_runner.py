@@ -1,13 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 import typing as t
+from importlib import metadata
 
 import pytest
+from pydantic import Field
 
+from sqlmesh.core.config import RunnerConfig
 from sqlmesh.core.context import Context
-from sqlmesh.core.runner import LocalRunner, RunRequest, Runtime, WorkGraph, compile_run
+from sqlmesh.core.runner import LocalRunner, Runner, RunRequest, Runtime, WorkGraph, compile_run
 from sqlmesh.core.runner.units import EvaluateSnapshot
 from sqlmesh.utils import CompletionStatus
 from sqlmesh.utils.date import to_timestamp
+from sqlmesh.utils.errors import ConfigError
 from tests.conftest import push_plan
 
 pytestmark = pytest.mark.slow
@@ -367,3 +371,75 @@ def test_units_do_not_recycle_other_workers_connections(init_and_plan_context: t
         assert execute(unit, graph, runtime).ok
         recycle.assert_not_called()
     recycle.assert_called_once()
+
+
+class _RecordingRunnerConfig(RunnerConfig):
+    """A runner from outside SQLMesh: records each request and hands it to LocalRunner."""
+
+    type_: t.Literal["recording"] = Field(alias="type", default="recording")
+    calls: t.ClassVar[t.List[str]] = []
+
+    def create_runner(self, runtime: Runtime) -> Runner:
+        calls = self.calls
+
+        class _Recording(LocalRunner):
+            def apply(self, plan, circuit_breaker=None):
+                calls.append("apply")
+                return super().apply(plan, circuit_breaker)
+
+            def run(self, request, circuit_breaker=None):
+                calls.append(f"run:{request.environment}")
+                return super().run(request, circuit_breaker)
+
+        return _Recording(runtime, max_workers=runtime.concurrent_tasks)
+
+
+def _register_runner(mocker, name: str, value: str) -> t.List[str]:
+    """Adds one `sqlmesh.runners` entry point; returns the groups looked up for runners since."""
+    from sqlmesh.core.config import scheduler
+
+    real = metadata.entry_points
+    looked_up: t.List[str] = []
+
+    def entry_points(*, group: str) -> t.Any:
+        if group != "sqlmesh.runners":
+            return real(group=group)
+        looked_up.append(group)
+        return [metadata.EntryPoint(name=name, value=value, group=group)]
+
+    mocker.patch.object(scheduler.metadata, "entry_points", side_effect=entry_points)
+    mocker.patch.object(scheduler, "_runner_config_types", None)
+    return looked_up
+
+
+def test_runner_registered_by_entry_point_applies_and_runs(
+    init_and_plan_context: t.Callable, mocker
+):
+    from sqlmesh.core.config import Config
+
+    entry_points = _register_runner(mocker, "recording", f"{__name__}:_RecordingRunnerConfig")
+    _RecordingRunnerConfig.calls.clear()
+
+    project_context, _ = init_and_plan_context("examples/sushi")
+    # As `default_scheduler: {type: recording}` in config.yaml.
+    scheduler = Config.parse_obj({"default_scheduler": {"type": "recording"}}).default_scheduler
+    assert entry_points == ["sqlmesh.runners"]
+    assert isinstance(scheduler, _RecordingRunnerConfig)
+    config = project_context.config.copy(update={"default_scheduler": scheduler})
+
+    context = Context(paths=project_context.path, config=config)
+    for model in context.models.values():
+        if model.start:
+            context.upsert_model(model.name, start="2022-01-01")
+    context.plan("prod", auto_apply=True, no_prompts=True, skip_backfill=True)
+    assert context.run("prod", **RUN)
+    assert _RecordingRunnerConfig.calls == ["apply", "run:prod"]
+
+
+def test_runner_entry_point_must_be_a_runner_config(mocker):
+    from sqlmesh.core.config import Config
+
+    _register_runner(mocker, "bad", "sqlmesh.core.runner:LocalRunner")
+
+    with pytest.raises(ConfigError, match="'bad' must be a subclass of RunnerConfig"):
+        Config.parse_obj({"default_scheduler": {"type": "bad"}})

@@ -3,6 +3,8 @@ from __future__ import annotations
 import abc
 import typing as t
 
+from importlib import metadata
+
 from pydantic import Field, ValidationError
 
 from sqlglot.helper import subclasses
@@ -20,6 +22,7 @@ from sqlmesh.utils.pydantic import field_validator, validation_error_message
 
 if t.TYPE_CHECKING:
     from sqlmesh.core.context import GenericContext
+    from sqlmesh.core.runner import Runner, Runtime
 
 from sqlmesh.utils.config import sensitive_fields, excluded_fields
 
@@ -122,10 +125,18 @@ class _EngineAdapterStateSyncSchedulerConfig(SchedulerConfig):
         )
 
 
-class BuiltInSchedulerConfig(_EngineAdapterStateSyncSchedulerConfig, BaseConfig):
-    """The Built-In Scheduler configuration."""
+class RunnerConfig(_EngineAdapterStateSyncSchedulerConfig, BaseConfig):
+    """Configures a `sqlmesh.core.runner.Runner`, which applies plans and runs environments.
 
-    type_: t.Literal["builtin"] = Field(alias="type", default="builtin")
+    Runners outside SQLMesh register their config class under the `sqlmesh.runners` entry point
+    group. It is selected by its `type` under `scheduler:` in config, like the built-in one.
+    """
+
+    type_: str = Field(alias="type")
+
+    @abc.abstractmethod
+    def create_runner(self, runtime: Runtime) -> Runner:
+        """Creates the runner that applies plans and runs environments with this runtime."""
 
     def create_plan_evaluator(self, context: GenericContext) -> PlanEvaluator:
         return BuiltInPlanEvaluator(
@@ -136,6 +147,7 @@ class BuiltInSchedulerConfig(_EngineAdapterStateSyncSchedulerConfig, BaseConfig)
             console=context.console,
             concurrent_tasks=context.concurrent_tasks,
             notification_target_manager=context.notification_target_manager,
+            create_runner=self.create_runner,
         )
 
     def get_default_catalog_per_gateway(self, context: GenericContext) -> t.Dict[str, str]:
@@ -166,11 +178,46 @@ class BuiltInSchedulerConfig(_EngineAdapterStateSyncSchedulerConfig, BaseConfig)
         return default_catalogs_per_gateway
 
 
+class BuiltInSchedulerConfig(RunnerConfig):
+    """The Built-In Scheduler configuration: runs everything in this process with `LocalRunner`."""
+
+    type_: t.Literal["builtin"] = Field(alias="type", default="builtin")
+
+    def create_runner(self, runtime: Runtime) -> Runner:
+        # Imported here because the runner imports this package.
+        from sqlmesh.core.runner import LocalRunner
+
+        return LocalRunner(runtime, max_workers=runtime.concurrent_tasks)
+
+
 SCHEDULER_CONFIG_TO_TYPE: t.Dict[str, t.Type[SchedulerConfig]] = {
     tpe.all_field_infos()["type_"].default: tpe
-    for tpe in subclasses(__name__, BaseConfig, exclude={BaseConfig})
+    for tpe in subclasses(__name__, BaseConfig, exclude={BaseConfig, RunnerConfig})
     if issubclass(tpe, SchedulerConfig)
 }
+
+_runner_config_types: t.Optional[t.Dict[str, t.Type[RunnerConfig]]] = None
+
+
+def get_scheduler_config_type(scheduler_type: str) -> t.Optional[t.Type[SchedulerConfig]]:
+    """Finds a scheduler config type among the built-in ones and the `sqlmesh.runners` entry points."""
+    global _runner_config_types
+
+    if scheduler_type in SCHEDULER_CONFIG_TO_TYPE:
+        return SCHEDULER_CONFIG_TO_TYPE[scheduler_type]
+
+    if _runner_config_types is None:
+        types: t.Dict[str, t.Type[RunnerConfig]] = {}
+        for entry_point in metadata.entry_points(group="sqlmesh.runners"):
+            config_type = entry_point.load()
+            if not (isinstance(config_type, type) and issubclass(config_type, RunnerConfig)):
+                raise ConfigError(
+                    f"Runner entry point '{entry_point.name}' must be a subclass of RunnerConfig."
+                )
+            types[config_type.all_field_infos()["type_"].default] = config_type
+        _runner_config_types = types
+
+    return _runner_config_types.get(scheduler_type)
 
 
 def _scheduler_config_validator(
@@ -183,11 +230,12 @@ def _scheduler_config_validator(
         raise ConfigError("Missing scheduler type.")
 
     scheduler_type = v["type"]
-    if scheduler_type not in SCHEDULER_CONFIG_TO_TYPE:
+    config_type = get_scheduler_config_type(scheduler_type)
+    if config_type is None:
         raise ConfigError(f"Unknown scheduler type '{scheduler_type}'.")
 
     try:
-        return SCHEDULER_CONFIG_TO_TYPE[scheduler_type](**v)
+        return config_type(**v)
     except ValidationError as e:
         raise ConfigError(
             validation_error_message(e, f"Invalid '{scheduler_type}' scheduler config:")
