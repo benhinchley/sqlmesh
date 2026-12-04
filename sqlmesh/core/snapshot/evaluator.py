@@ -29,6 +29,7 @@ import sys
 from collections import defaultdict
 from contextlib import contextmanager
 from functools import reduce
+from threading import Lock
 from sqlmesh.core.execution_observation import (
     action,
     observe_snapshot,
@@ -152,6 +153,8 @@ class SnapshotEvaluator:
         )
         self.selected_gateway = selected_gateway
         self.ddl_concurrent_tasks = ddl_concurrent_tasks
+        self._concurrent_depth = 0
+        self._concurrent_depth_lock = Lock()
 
     def evaluate(
         self,
@@ -678,10 +681,21 @@ class SnapshotEvaluator:
 
     @contextmanager
     def concurrent_context(self) -> t.Iterator[None]:
+        """Recycles other threads' connections on exit.
+
+        Contexts nest, including ones that worker threads open inside an outer one, and only
+        the outermost recycles: an inner exit would close connections other workers are using.
+        """
+        with self._concurrent_depth_lock:
+            self._concurrent_depth += 1
         try:
             yield
         finally:
-            self.recycle()
+            with self._concurrent_depth_lock:
+                self._concurrent_depth -= 1
+                outermost = self._concurrent_depth == 0
+            if outermost:
+                self.recycle()
 
     def recycle(self) -> None:
         """Closes all open connections and releases all allocated resources associated with any thread

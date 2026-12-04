@@ -12,7 +12,7 @@ from tests.conftest import push_plan
 
 pytestmark = pytest.mark.slow
 
-RUN = dict(start="2022-01-01", end="2022-01-05", execution_time="2022-01-06")
+RUN: t.Dict[str, t.Any] = dict(start="2022-01-01", end="2022-01-05", execution_time="2022-01-06")
 
 
 def _fixed_date_context(init_and_plan_context: t.Callable) -> Context:
@@ -347,3 +347,23 @@ def test_failed_restatement_plan_is_finished_by_the_next_run(
     assert orders.snapshot_id in evaluated
     assert runner.execute_graph(graph) == CompletionStatus.SUCCESS
     assert not compile_run(RunRequest(environment="prod", **RUN), runtime).has_work
+
+
+def test_units_do_not_recycle_other_workers_connections(init_and_plan_context: t.Callable, mocker):
+    # Units run on worker threads inside the runner's concurrent_context. Evaluator calls
+    # they make open their own concurrent_context, whose exit must not close the
+    # connections other units are using at that moment; only the runner's exit may.
+    from sqlmesh.core.runner import execute
+    from sqlmesh.core.runner.units import CreateTable
+
+    context = _fixed_date_context(init_and_plan_context)
+    runtime = Runtime.from_context(context)
+    graph = compile_run(RunRequest(environment="prod", **RUN), runtime)
+    unit = next(u for u in graph.units.values() if isinstance(u, CreateTable))
+    evaluator = runtime.snapshot_evaluator
+    recycle = mocker.spy(evaluator, "recycle")
+
+    with evaluator.concurrent_context():
+        assert execute(unit, graph, runtime).ok
+        recycle.assert_not_called()
+    recycle.assert_called_once()
