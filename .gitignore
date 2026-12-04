@@ -165,3 +165,6 @@ spark-warehouse/
 # claude
 .claude/
 
+
+# Amp orb portals
+.amp/portals/*

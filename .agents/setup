@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# Prepares a fresh Amp orb for SQLMesh development. Runs once per fresh orb and
+# again on top of stale snapshots, so every step must be idempotent and cheap when warm.
+set -euo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$repo_root"
+
+# SQLMesh's guidance says Python 3.13+ is not yet supported; match the devcontainer (3.12).
+python_version="3.12"
+
+step() {
+  local name="$1"
+  shift
+  local start=$SECONDS
+  echo "==> $name"
+  "$@"
+  echo "<== $name ($((SECONDS - start))s)"
+}
+
+install_system_packages() {
+  # JDK for the pyspark tests, unixODBC for pyodbc (matches CI's apt step).
+  local packages=(default-jdk-headless unixodbc-dev)
+  local missing=()
+  for pkg in "${packages[@]}"; do
+    dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q "install ok installed" || missing+=("$pkg")
+  done
+  if [ ${#missing[@]} -eq 0 ]; then
+    echo "already installed: ${packages[*]}"
+    return
+  fi
+  sudo apt-get update -qq
+  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "${missing[@]}"
+}
+
+install_python_deps() {
+  uv python install "$python_version"
+  if [ ! -x .venv/bin/python ] || ! .venv/bin/python -c "import sys; sys.exit(sys.version_info[:2] != (3, 12))"; then
+    uv venv --clear --python "$python_version" .venv
+  fi
+  # Same extras as `make install-dev`; uv skips quickly when everything is already satisfied.
+  VIRTUAL_ENV="$repo_root/.venv" uv pip install -e ".[dev,web,slack,dlt,lsp]" ./examples/custom_materializations
+}
+
+install_node_deps() {
+  CI=true pnpm install --frozen-lockfile
+}
+
+persist_venv_in_login_shells() {
+  # Amp and supervised services start in non-interactive login shells; put the venv on PATH there.
+  local marker="# sqlmesh orb: activate repository .venv"
+  if grep -Fqx "$marker" "$HOME/.bash_profile" 2>/dev/null; then
+    echo "login shell hook already present"
+    return
+  fi
+  cat >>"$HOME/.bash_profile" <<EOF
+
+$marker
+if [ -z "\${VIRTUAL_ENV:-}" ] && [ -x "$repo_root/.venv/bin/python" ]; then
+  export VIRTUAL_ENV="$repo_root/.venv"
+  export PATH="\$VIRTUAL_ENV/bin:\$PATH"
+fi
+EOF
+}
+
+step "system packages" install_system_packages
+step "python dependencies" install_python_deps
+step "node dependencies" install_node_deps
+step "login shell environment" persist_venv_in_login_shells
