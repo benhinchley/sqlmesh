@@ -19,6 +19,7 @@ from sqlmesh.core.console import Console, get_console
 from sqlmesh.core.environment import Environment
 from sqlmesh.core.notification_target import NotificationTargetManager
 from sqlmesh.core.plan.definition import EvaluatablePlan
+from sqlmesh.core.runner.leases import InMemoryLeaseStore, LeaseStore
 from sqlmesh.core.scheduler import Scheduler
 from sqlmesh.core.snapshot import Snapshot, SnapshotEvaluator, SnapshotId
 from sqlmesh.core.state_sync import StateSync
@@ -51,6 +52,9 @@ class Runtime:
     console: Console = field(default_factory=get_console)
     notification_target_manager: t.Optional[NotificationTargetManager] = None
     concurrent_tasks: int = 1
+    leases: LeaseStore = field(default_factory=InMemoryLeaseStore)
+    """Pass one store to every runtime whose runs and plans may overlap."""
+    lease_ttl_s: float = 3600.0
     """Workers for the parts of SQLMesh that still run their own pool, such as audits."""
 
     @classmethod

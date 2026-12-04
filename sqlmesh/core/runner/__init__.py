@@ -9,7 +9,12 @@ from sqlmesh.core.runner.compile import (
     compile_plan as compile_plan,
     compile_run as compile_run,
 )
+from sqlmesh.core.runner.dirty import mark_dirty as mark_dirty
 from sqlmesh.core.runner.execute import execute as execute
+from sqlmesh.core.runner.leases import (
+    InMemoryLeaseStore as InMemoryLeaseStore,
+    LeaseStore as LeaseStore,
+)
 from sqlmesh.core.runner.local import LocalRunner as LocalRunner
 from sqlmesh.core.runner.runtime import Runtime as Runtime
 from sqlmesh.core.runner.units import (

@@ -214,7 +214,9 @@ class WorkGraph(PydanticModel):
 
 
 class UnitResult(PydanticModel):
-    status: t.Literal["done", "already_done", "preempted", "failed"]
+    status: t.Literal["done", "already_done", "held_elsewhere", "preempted", "failed"]
+    """`held_elsewhere`: another holder leases an interval this unit needs. Batches before
+    it are recorded; executing the unit again continues from there."""
     error: t.Optional[str] = None
     retryable: bool = False
     _exception: t.Optional[Exception] = PrivateAttr(default=None)

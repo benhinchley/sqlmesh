@@ -7,6 +7,7 @@ from sqlmesh.core.context import Context
 from sqlmesh.core.runner import LocalRunner, RunRequest, Runtime, WorkGraph, compile_run
 from sqlmesh.core.runner.units import EvaluateSnapshot
 from sqlmesh.utils import CompletionStatus
+from sqlmesh.utils.date import to_timestamp
 from tests.conftest import push_plan
 
 pytestmark = pytest.mark.slow
@@ -172,3 +173,139 @@ def test_plan_graph_applies_after_a_round_trip(init_and_plan_context: t.Callable
     assert _outcome(context) == expected
     env = context.state_sync.get_environment("prod")
     assert env and env.finalized_ts
+
+
+def _orders_unit(graph: WorkGraph) -> EvaluateSnapshot:
+    return next(
+        u
+        for u in graph.units.values()
+        if isinstance(u, EvaluateSnapshot) and u.snapshot.name.endswith('"orders"')
+    )
+
+
+def _walk(graph: WorkGraph, runtime: Runtime, stop_at: t.Optional[str] = None) -> None:
+    from sqlmesh.core.runner import execute
+
+    walker = graph.walker()
+    while not walker.done:
+        unit_id = sorted(walker.ready())[0]
+        if unit_id == stop_at:
+            return
+        walker.start(unit_id)
+        execute(graph.units[unit_id], graph, runtime).raise_for_status()
+        walker.finish(unit_id)
+
+
+def test_interval_held_by_another_run_is_not_evaluated(init_and_plan_context: t.Callable, mocker):
+    from sqlmesh.core.runner import execute
+    from sqlmesh.core.runner.leases import lease_key
+    from sqlmesh.core.scheduler import Scheduler
+
+    context = _fixed_date_context(init_and_plan_context)
+    runtime = Runtime.from_context(context)
+    graph = compile_run(RunRequest(environment="prod", **RUN), runtime)
+    unit = _orders_unit(graph)
+    orders = runtime.snapshots(graph.snapshot_ids)[unit.snapshot]
+    interval = unit.batches[0].interval
+
+    _walk(graph, runtime, stop_at=unit.id)
+    assert runtime.leases.acquire(
+        lease_key(orders), interval, "other-run", priority=False, ttl_s=60
+    )
+    evaluate = mocker.spy(Scheduler, "evaluate")
+    assert execute(unit, graph, runtime).status == "held_elsewhere"
+    assert evaluate.call_count == 0
+
+    runtime.leases.release(lease_key(orders), interval, "other-run")
+    assert execute(unit, graph, runtime).status == "done"
+    assert evaluate.call_count == len(unit.batches)
+
+
+def test_marker_written_during_evaluation_survives(init_and_plan_context: t.Callable, mocker):
+    from sqlmesh.core.runner import execute, mark_dirty
+    from sqlmesh.core.snapshot import SnapshotEvaluator
+
+    context = _fixed_date_context(init_and_plan_context)
+    runtime = Runtime.from_context(context)
+    graph = compile_run(RunRequest(environment="prod", **RUN), runtime)
+    unit = _orders_unit(graph)
+    snapshots = runtime.snapshots(graph.snapshot_ids)
+    interval = unit.batches[0].interval
+    _walk(graph, runtime, stop_at=unit.id)
+
+    # Late data for orders lands after the warehouse write, before the interval is recorded.
+    original = SnapshotEvaluator.evaluate
+
+    def evaluate_with_late_data(self, *args, **kwargs):
+        result = original(self, *args, **kwargs)
+        mark_dirty(runtime, snapshots, {unit.snapshot: interval})
+        return result
+
+    mocker.patch.object(SnapshotEvaluator, "evaluate", evaluate_with_late_data)
+    assert execute(unit, graph, runtime).ok
+
+    # Recording the batch did not clear the marker: the interval is still to be re-filled.
+    orders = runtime.with_current_intervals(snapshots[unit.snapshot])
+    orders.apply_pending_restatement_intervals()
+    assert not any(s <= interval[0] and interval[1] <= e for s, e in orders.intervals)
+
+
+def test_mark_dirty_refills_downstream_on_the_next_run(init_and_plan_context: t.Callable):
+    from sqlmesh.core.runner import mark_dirty
+
+    context = _fixed_date_context(init_and_plan_context)
+    runtime = Runtime.from_context(context)
+    runner = LocalRunner(runtime)
+    assert runner.run(RunRequest(environment="prod", **RUN)) == CompletionStatus.SUCCESS
+    graph = compile_run(RunRequest(environment="prod", **RUN), runtime)
+    assert not graph.has_work
+
+    snapshots = runtime.snapshots(graph.snapshot_ids)
+    orders_id = next(s for s in snapshots if s.name.endswith('"orders"'))
+    day = (to_timestamp("2022-01-02"), to_timestamp("2022-01-03"))
+    marked = mark_dirty(runtime, snapshots, {orders_id: day})
+    assert orders_id in marked and len(marked) > 1
+
+    graph = compile_run(RunRequest(environment="prod", **RUN), runtime)
+    evaluated = {u.snapshot for u in graph.units.values() if isinstance(u, EvaluateSnapshot)}
+    assert orders_id in evaluated
+    assert evaluated <= set(marked)
+    assert runner.execute_graph(graph) == CompletionStatus.SUCCESS
+    assert not compile_run(RunRequest(environment="prod", **RUN), runtime).has_work
+
+
+def test_claim_is_dropped_when_another_holder_fills_the_interval(
+    init_and_plan_context: t.Callable,
+):
+    from sqlmesh.core.runner import execute, mark_dirty
+    from sqlmesh.core.runner.leases import lease_key
+
+    context = _fixed_date_context(init_and_plan_context)
+    runtime = Runtime.from_context(context)
+    assert (
+        LocalRunner(runtime).run(RunRequest(environment="prod", **RUN)) == CompletionStatus.SUCCESS
+    )
+    snapshots = runtime.snapshots(
+        compile_run(RunRequest(environment="prod", **RUN), runtime).snapshot_ids
+    )
+    orders_id = next(s for s in snapshots if s.name.endswith('"orders"'))
+    day = (to_timestamp("2022-01-02"), to_timestamp("2022-01-03"))
+    mark_dirty(runtime, {orders_id: snapshots[orders_id]}, {orders_id: day})
+
+    graph = compile_run(RunRequest(environment="prod", **RUN), runtime)
+    unit = _orders_unit(graph)
+    interval = unit.batches[0].interval
+    key = lease_key(snapshots[orders_id])
+
+    # Another holder is re-filling the dirty interval, so this unit leaves a priority claim.
+    assert runtime.leases.acquire(key, interval, "other", priority=True, ttl_s=60)
+    assert execute(unit, graph, runtime).status == "held_elsewhere"
+    assert not runtime.leases.acquire(key, interval, "third", priority=False, ttl_s=60)
+
+    # The other holder records the interval and releases.
+    context.state_sync.add_interval(snapshots[orders_id], *interval)
+    runtime.leases.release(key, interval, "other")
+    assert execute(unit, graph, runtime).status == "already_done"
+
+    # The claim went with it: new runs are not blocked until it expires.
+    assert runtime.leases.acquire(key, interval, "third", priority=False, ttl_s=60)

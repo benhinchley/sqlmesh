@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+import time
 import typing as t
 
 from sqlmesh.core.execution_observation import action, execution_context_factory
@@ -34,9 +35,10 @@ class UnitFailedError(SQLMeshError):
 
 
 class LocalRunner:
-    def __init__(self, runtime: Runtime, max_workers: int = 1):
+    def __init__(self, runtime: Runtime, max_workers: int = 1, lease_poll_s: float = 1.0):
         self.runtime = runtime
         self.max_workers = max_workers
+        self.lease_poll_s = lease_poll_s
 
     def run(
         self,
@@ -119,6 +121,13 @@ class LocalRunner:
             if circuit_breaker and circuit_breaker():
                 raise CircuitBreakerError()
             result = execute(graph.units[unit_id], graph, self.runtime)
+            while result.status == "held_elsewhere":
+                # Another run or plan is filling an interval this unit needs. Once it records
+                # it, executing again skips it, so the work is not repeated.
+                time.sleep(self.lease_poll_s)
+                if circuit_breaker and circuit_breaker():
+                    raise CircuitBreakerError()
+                result = execute(graph.units[unit_id], graph, self.runtime)
             results[unit_id] = result
             if result.status == "preempted":
                 raise CircuitBreakerError()

@@ -13,6 +13,8 @@ from sqlmesh.core.macros import RuntimeStage
 from sqlmesh.core.model.definition import AuditResult
 from sqlmesh.core.plan.common import identify_restatement_intervals_across_snapshot_versions
 from sqlmesh.core.plan.definition import EvaluatablePlan
+from sqlmesh.core.runner.dirty import write_dirty_markers
+from sqlmesh.core.runner.leases import lease_key
 from sqlmesh.core.runner.runtime import Runtime
 from sqlmesh.core.runner.units import (
     AuditSnapshots,
@@ -36,7 +38,13 @@ from sqlmesh.core.runner.units import (
     WorkUnit,
 )
 from sqlmesh.core.scheduler import Scheduler
-from sqlmesh.core.snapshot import Snapshot, SnapshotCreationFailedError, SnapshotId, SnapshotIdBatch
+from sqlmesh.core.snapshot import (
+    Snapshot,
+    SnapshotCreationFailedError,
+    SnapshotId,
+    SnapshotIdBatch,
+    SnapshotIntervals,
+)
 from sqlmesh.core.snapshot.definition import Interval, SnapshotTableInfo, to_view_mapping
 from sqlmesh.utils.concurrency import NodeExecutionFailedError
 from sqlmesh.utils.date import TimeLike, now, now_timestamp, to_timestamp
@@ -81,8 +89,7 @@ def graph_snapshots(graph: WorkGraph, runtime: Runtime) -> t.Dict[SnapshotId, Sn
 def _execute(unit: WorkUnit, graph: WorkGraph, runtime: Runtime) -> UnitResult:
     state = runtime.state_sync
     if isinstance(unit, RecordAutoRestatements):
-        if unit.intervals:
-            state.add_snapshots_intervals(unit.intervals)
+        write_dirty_markers(runtime, unit.intervals, graph_snapshots(graph, runtime).values())
         state.update_auto_restatements(dict(unit.next_auto_restatement_ts))
         return UnitResult(status="done")
 
@@ -383,45 +390,91 @@ def _evaluate(
 ) -> UnitResult:
     snapshot = snapshots[unit.snapshot]
     scheduler = runtime.scheduler(snapshots.values())
-    current = _current([snapshot], graph, runtime)[0]
-    # Pending restatements are stored next to filled intervals and still count as missing.
-    current.apply_pending_restatement_intervals()
+    is_deployable = graph.deployability_index.is_deployable(snapshot)
+    key = lease_key(snapshot, is_deployable)
+    current = _evaluation_view(snapshot, graph, runtime)
     ran = False
+    holder = graph.origin.id
     for batch in unit.batches:
         if _is_recorded(current, batch.interval, graph):
+            # Drop a claim left by an earlier attempt, now that another holder filled it.
+            runtime.leases.release(key, batch.interval, holder)
             continue
-        runtime.console.start_snapshot_evaluation_progress(snapshot)
-        started_ts = now_timestamp()
-        audit_results: t.List[AuditResult] = []
-        duration_ms: t.Optional[int] = None
+        if not runtime.leases.acquire(
+            key,
+            batch.interval,
+            holder,
+            priority=_is_refill(current, batch.interval, graph),
+            ttl_s=runtime.lease_ttl_s,
+        ):
+            return UnitResult(status="held_elsewhere")
         try:
-            with action(
-                "model",
-                "evaluate",
-                snapshot=snapshot,
-                interval=batch.interval,
-                batch_index=batch.index,
-                execution_time=graph.execution_time,
-                audit_only=False,
-            ):
-                audit_results = _evaluate_batch(scheduler, current, unit, batch, graph)
-            duration_ms = now_timestamp() - started_ts
+            # Another holder may have recorded the interval before this lease was granted.
+            current = _evaluation_view(snapshot, graph, runtime)
+            if _is_recorded(current, batch.interval, graph):
+                continue
+            _run_batch(scheduler, snapshot, current, unit, batch, graph, runtime)
+            ran = True
         finally:
-            failed_audits = sum(1 for r in audit_results if r.count)
-            runtime.console.update_snapshot_evaluation_progress(
-                snapshot,
-                batch.interval,
-                batch.index,
-                duration_ms,
-                len(audit_results) - failed_audits,
-                failed_audits,
-                execution_stats=runtime.snapshot_evaluator.execution_tracker.get_execution_stats(
-                    SnapshotIdBatch(snapshot_id=snapshot.snapshot_id, batch_id=batch.index)
-                ),
-                auto_restatement_triggers=unit.auto_restatement_triggers or None,
+            invalidated = runtime.leases.release(key, batch.interval, holder)
+        if invalidated and is_deployable:
+            # The batch may have read data from before the change that marked it dirty, and
+            # recording it cleared the marker, so mark it again.
+            write_dirty_markers(
+                runtime,
+                [
+                    SnapshotIntervals(
+                        name=snapshot.name,
+                        identifier=None,
+                        version=snapshot.version,
+                        dev_version=None,
+                        pending_restatement_intervals=invalidated,
+                    )
+                ],
+                [snapshot],
             )
-        ran = True
     return UnitResult(status="done" if ran else "already_done")
+
+
+def _run_batch(
+    scheduler: Scheduler,
+    snapshot: Snapshot,
+    current: Snapshot,
+    unit: EvaluateSnapshot,
+    batch: Batch,
+    graph: WorkGraph,
+    runtime: Runtime,
+) -> None:
+    runtime.console.start_snapshot_evaluation_progress(snapshot)
+    started_ts = now_timestamp()
+    audit_results: t.List[AuditResult] = []
+    duration_ms: t.Optional[int] = None
+    try:
+        with action(
+            "model",
+            "evaluate",
+            snapshot=snapshot,
+            interval=batch.interval,
+            batch_index=batch.index,
+            execution_time=graph.execution_time,
+            audit_only=False,
+        ):
+            audit_results = _evaluate_batch(scheduler, current, unit, batch, graph)
+        duration_ms = now_timestamp() - started_ts
+    finally:
+        failed_audits = sum(1 for r in audit_results if r.count)
+        runtime.console.update_snapshot_evaluation_progress(
+            snapshot,
+            batch.interval,
+            batch.index,
+            duration_ms,
+            len(audit_results) - failed_audits,
+            failed_audits,
+            execution_stats=runtime.snapshot_evaluator.execution_tracker.get_execution_stats(
+                SnapshotIdBatch(snapshot_id=snapshot.snapshot_id, batch_id=batch.index)
+            ),
+            auto_restatement_triggers=unit.auto_restatement_triggers or None,
+        )
 
 
 def _evaluate_batch(
@@ -463,6 +516,27 @@ def _current(snapshots: t.List[Snapshot], graph: WorkGraph, runtime: Runtime) ->
             if snapshot_id == snapshot.snapshot_id:
                 snapshot.remove_interval(interval)
     return current
+
+
+def _evaluation_view(snapshot: Snapshot, graph: WorkGraph, runtime: Runtime) -> Snapshot:
+    current = _current([snapshot], graph, runtime)[0]
+    # Dirty intervals stay recorded next to their markers and count as missing.
+    current.apply_pending_restatement_intervals()
+    return current
+
+
+def _is_refill(snapshot: Snapshot, interval: Interval, graph: WorkGraph) -> bool:
+    """Whether evaluating the interval replaces data that was recorded before.
+
+    True for dirty intervals, restatements and rebuilds. These take priority leases.
+    """
+    if snapshot.snapshot_id in graph.rebuilt_snapshots:
+        return True
+    dirty = list(snapshot.pending_restatement_intervals) + [
+        i for s_id, i in graph.restated_intervals if s_id == snapshot.snapshot_id
+    ]
+    start, end = interval
+    return any(s < end and start < e for s, e in dirty)
 
 
 def _is_recorded(snapshot: Snapshot, interval: Interval, graph: WorkGraph) -> bool:

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import sys
 import typing as t
 from collections import defaultdict
 from datetime import datetime, timedelta
@@ -2380,27 +2379,9 @@ def apply_auto_restatements(
             auto_restatement_triggers[s_id] = unique(upstream_triggers)
 
         if auto_restated_intervals:
-            auto_restated_interval_start = sys.maxsize
-            auto_restated_interval_end = -sys.maxsize
-            for interval in auto_restated_intervals:
-                auto_restated_interval_start = min(auto_restated_interval_start, interval[0])
-                auto_restated_interval_end = max(auto_restated_interval_end, interval[1])
-
-            interval_to_remove_start = snapshot.node.interval_unit.cron_floor(
-                auto_restated_interval_start
+            removal_interval = _restatement_interval(
+                snapshot, auto_restated_intervals, execution_time
             )
-            interval_to_remove_end = snapshot.node.interval_unit.cron_floor(
-                auto_restated_interval_end
-            )
-            if auto_restated_interval_end > to_timestamp(interval_to_remove_end):
-                interval_to_remove_end = snapshot.node.interval_unit.cron_next(
-                    interval_to_remove_end
-                )
-
-            removal_interval = snapshot.get_removal_interval(
-                interval_to_remove_start, interval_to_remove_end, execution_time=execution_time
-            )
-
             auto_restated_intervals_per_snapshot[s_id] = removal_interval
             snapshot.pending_restatement_intervals = merge_intervals(
                 [*snapshot.pending_restatement_intervals, removal_interval]
@@ -2424,6 +2405,43 @@ def apply_auto_restatements(
         ],
         auto_restatement_triggers,
     )
+
+
+def dirty_intervals(
+    snapshots: t.Dict[SnapshotId, Snapshot],
+    roots: t.Dict[SnapshotId, Interval],
+    execution_time: TimeLike,
+) -> t.Dict[SnapshotId, Interval]:
+    """The intervals to restate when the given intervals of `roots` change.
+
+    Extends each root's interval to every downstream snapshot, rounded to that snapshot's
+    interval unit, the same way auto-restatement does. Models that disable restatement are
+    left out and stop the propagation.
+    """
+    result: t.Dict[SnapshotId, Interval] = {}
+    for s_id in snapshots_to_dag(snapshots.values()):
+        snapshot = snapshots.get(s_id)
+        if not snapshot or not snapshot.is_model or snapshot.model.disable_restatement:
+            continue
+        intervals = [result[p] for p in snapshot.parents if p in result]
+        if s_id in roots:
+            intervals.append(roots[s_id])
+        if intervals:
+            result[s_id] = _restatement_interval(snapshot, intervals, execution_time)
+    return result
+
+
+def _restatement_interval(
+    snapshot: Snapshot, intervals: t.List[Interval], execution_time: TimeLike
+) -> Interval:
+    """The snapshot's interval covering all given intervals, rounded to its interval unit."""
+    start = min(i[0] for i in intervals)
+    end = max(i[1] for i in intervals)
+    remove_start = snapshot.node.interval_unit.cron_floor(start)
+    remove_end = snapshot.node.interval_unit.cron_floor(end)
+    if end > to_timestamp(remove_end):
+        remove_end = snapshot.node.interval_unit.cron_next(remove_end)
+    return snapshot.get_removal_interval(remove_start, remove_end, execution_time=execution_time)
 
 
 def parent_snapshots_by_name(
