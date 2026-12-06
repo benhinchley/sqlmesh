@@ -26,6 +26,9 @@ class ServerConfig(BaseConfig):
     accepts every request, which only suits a server bound to localhost."""
     timeout_s: float = 60.0
     """How long a client waits for one HTTP response; jobs themselves may run longer."""
+    run_tests: t.Optional[bool] = None
+    """Server only: whether clients send unit tests here. Defaults to yes when the test
+    connection is a remote database, and no for DuckDB, which clients run in process."""
 
     def resolve_token(self) -> t.Optional[str]:
         if isinstance(self.token, TokenSource):

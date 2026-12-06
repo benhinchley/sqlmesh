@@ -605,7 +605,29 @@ class GithubController:
         if prod_plan.user_provided_flags:
             summary += self._generate_plan_flags_section(prod_plan.user_provided_flags)
 
+        summary += self._server_job_section()
         return summary
+
+    def _server_job_section(self) -> str:
+        """Where the PR environment was applied, when a SQLMesh server applied it: the job,
+        and the rows and warehouse queries its units reported."""
+        remote = self._context._remote
+        job = self._context.last_job
+        if remote is None or job is None:
+            return ""
+        units = remote.units(job.id)
+        batches = [b for u in units for b in u.batches]
+        rows = sum(b.rows_processed or 0 for b in batches)
+        query_ids = [q for b in batches for q in b.query_ids]
+        lines = [
+            "",
+            f"**Applied by SQLMesh server** `{remote.url}` as job `{job.id}`: "
+            f"{len(units)} units, {len(batches)} batches"
+            + (f", {rows} rows" if rows else "")
+            + (f", {len(query_ids)} warehouse queries" if query_ids else "")
+            + ".",
+        ]
+        return "\n".join(lines) + "\n"
 
     def _get_pr_environment_summary_skipped(self, exception: t.Optional[Exception] = None) -> str:
         if isinstance(exception, NoChangesPlanError):
@@ -945,7 +967,7 @@ class GithubController:
                 self._console.consume_captured_output()
                 self._console.log_test_results(
                     result,
-                    self._context.test_connection_config._engine_adapter.DIALECT,
+                    self._context.test_dialect,
                 )
                 test_summary = self._console.consume_captured_output()
                 test_title = "Tests Passed" if result.wasSuccessful() else "Tests Failed"

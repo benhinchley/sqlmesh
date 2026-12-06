@@ -43,6 +43,7 @@ import traceback
 import typing as t
 from functools import cached_property
 from io import StringIO
+import unittest
 from pathlib import Path
 from shutil import rmtree
 from types import MappingProxyType
@@ -54,6 +55,7 @@ from sqlmesh.core import analytics
 from sqlmesh.core.events import Observer
 from sqlmesh.core.execution_observation import console_observer_scope
 from sqlmesh.core.service.service import JanitorRequest
+from sqlmesh.core.service.jobs import JobInfo
 from sqlmesh.core.service.transport import ServerClient
 from sqlmesh.core import constants as c
 from sqlmesh.core.analytics import python_api_analytics
@@ -255,6 +257,20 @@ class BaseContext(abc.ABC):
             A PySpark dataframe.
         """
         return self.engine_adapter.fetch_pyspark_df(query, quote_identifiers=quote_identifiers)
+
+
+class _RemoteTest(unittest.TestCase):
+    """A test that ran on the server, named as the server reported it."""
+
+    def __init__(self, name: str):
+        super().__init__()
+        self._name = name
+
+    def __str__(self) -> str:
+        return self._name
+
+    def runTest(self) -> None:  # pragma: no cover
+        pass
 
 
 class ExecutionContext(BaseContext):
@@ -671,6 +687,18 @@ class GenericContext(BaseContext, t.Generic[C]):
         if self._remote is not None:
             return self._remote.state_reader
         return self.state_sync
+
+    def fetchdf(
+        self, query: t.Union[exp.Expr, str], quote_identifiers: bool = False
+    ) -> pd.DataFrame:
+        if self._remote is not None:
+            sql = (
+                query
+                if isinstance(query, str)
+                else query.sql(dialect=self.default_dialect, identify=quote_identifiers)
+            )
+            return self._remote.fetchdf(sql)
+        return super().fetchdf(query, quote_identifiers=quote_identifiers)
 
     @cached_property
     def _remote(self) -> t.Optional[RemoteServerClient]:
@@ -1133,6 +1161,22 @@ class GenericContext(BaseContext, t.Generic[C]):
             and not parent_snapshot.categorized
         ]
 
+        if self._remote is not None:
+            from sqlmesh.core.service.warehouse import EvaluateRequest
+
+            upstream = self.dag.upstream(snapshot.model.fqn)
+            return self._remote.evaluate(
+                EvaluateRequest(
+                    snapshot=snapshot,
+                    snapshots=[snapshots[p] for p in upstream if p in snapshots],
+                    start=start,
+                    end=end,
+                    execution_time=execution_time,
+                    limit=limit or c.DEFAULT_MAX_LIMIT,
+                    expand=expand,
+                )
+            )
+
         df = self.snapshot_evaluator.evaluate_and_fetch(
             snapshot,
             start=start,
@@ -1513,8 +1557,14 @@ class GenericContext(BaseContext, t.Generic[C]):
                 a PR environment may never have been created.
         """
         name = Environment.sanitize_name(name)
-        if must_exist and self.state_sync.get_environment(name) is None:
+        if must_exist and self.state_reader.get_environment(name) is None:
             raise SQLMeshError(f"Environment '{name}' was not found.")
+        if self._remote is not None:
+            self._remote.invalidate_environment(name, sync=sync, observer=self._event_observer())
+            self.console.log_success(
+                f"Environment '{name}' {'deleted' if sync else 'invalidated'}."
+            )
+            return
         self.state_sync.invalidate_environment(name)
         if sync:
             self._cleanup_environments(name=name)
@@ -1943,6 +1993,10 @@ class GenericContext(BaseContext, t.Generic[C]):
             test_meta = baseline_meta
             tests_skipped = 0
 
+        if self._remote is not None and self._remote_meta.remote_tests:
+            # The test connection is a remote database only the server can reach.
+            return self._test_on_server(test_meta, tests_skipped, stream)
+
         result = run_tests(
             model_test_metadata=test_meta,
             models=self._models,
@@ -1957,11 +2011,53 @@ class GenericContext(BaseContext, t.Generic[C]):
         )
         result.tests_skipped = tests_skipped
 
-        self.console.log_test_results(
-            result,
-            self.test_connection_config._engine_adapter.DIALECT,
-        )
+        self.console.log_test_results(result, self.test_dialect)
 
+        return result
+
+    def _test_on_server(
+        self,
+        test_meta: t.List[ModelTestMetadata],
+        tests_skipped: int,
+        stream: t.Optional[t.TextIO],
+    ) -> ModelTextTestResult:
+        from sqlmesh.core.service.warehouse import TestsRequest
+
+        assert self._remote is not None
+        snapshots = self.snapshots
+        names = {m.model_name for m in test_meta}
+        needed = set()
+        for name in names:
+            fqn = self._node_or_snapshot_to_fqn(name) if name else None
+            if fqn and fqn in snapshots:
+                needed.add(fqn)
+                needed.update(p for p in self.dag.upstream(fqn) if p in snapshots)
+        outcome = self._remote.run_tests(
+            TestsRequest(
+                tests=[
+                    {"path": str(m.path), "test_name": m.test_name, "body": dict(m.body)}
+                    for m in test_meta
+                ],
+                snapshots=[snapshots[n] for n in sorted(needed)],
+                gateway=self.selected_gateway or None,
+                default_catalog=self.default_catalog,
+                dialect=self.default_dialect,
+            )
+        )
+        output = stream or StringIO()
+        output.write(outcome.output)
+        result = ModelTextTestResult(
+            stream=unittest.runner._WritelnDecorator(output),  # type: ignore
+            verbosity=1,
+            descriptions=True,
+            console=self.console,
+        )
+        result.testsRun = outcome.tests_run
+        result.failures = [(_RemoteTest(n), d) for n, d in outcome.failures]  # type: ignore
+        result.errors = [(_RemoteTest(n), d) for n, d in outcome.errors]  # type: ignore
+        result.skipped = [(_RemoteTest(n), d) for n, d in outcome.skipped]  # type: ignore
+        result.tests_skipped = tests_skipped
+        self.console.log_test_results(result, self.default_dialect or "")
         return result
 
     @python_api_analytics
@@ -2365,7 +2461,9 @@ class GenericContext(BaseContext, t.Generic[C]):
         )
         try:
             with console_observer_scope(self.console):
-                self._server.apply(evaluatable, self._event_observer(evaluatable), circuit_breaker)
+                self.last_job = self._server.apply(
+                    evaluatable, self._event_observer(evaluatable), circuit_breaker
+                )
         except Exception as e:
             analytics.collector.on_plan_apply_end(plan_id=evaluatable.plan_id, error=e)
             raise
@@ -2375,6 +2473,9 @@ class GenericContext(BaseContext, t.Generic[C]):
             if self._remote is None:
                 self.snapshot_evaluator.recycle()
             self.console.stop_plan_evaluation()
+
+    last_job: t.Optional[JobInfo] = None
+    """The job that applied the last plan, with its ID on the server when there is one."""
 
     @cached_property
     def _server(self) -> ServerClient:
@@ -2678,11 +2779,20 @@ class GenericContext(BaseContext, t.Generic[C]):
 
     @cached_property
     def test_connection_config(self) -> ConnectionConfig:
+        if self._remote is not None and self._remote_meta.remote_tests:
+            raise SQLMeshError("Unit tests for this project run on its server.")
         return self.config.get_test_connection(
             self.gateway,
             self.default_catalog,
             default_catalog_dialect=self.config.dialect,
         )
+
+    @property
+    def test_dialect(self) -> str:
+        """The dialect unit test output is rendered in."""
+        if self._remote is not None and self._remote_meta.remote_tests:
+            return self.default_dialect or ""
+        return self.test_connection_config._engine_adapter.DIALECT
 
     @cached_property
     def environment_catalog_mapping(self) -> RegexKeyDict:

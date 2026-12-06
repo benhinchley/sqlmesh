@@ -258,3 +258,64 @@ def test_read_apis_serve_tables_freshness_catalog_and_lineage(
     assert fqn("sushi.orders") in lineage.upstream
     assert fqn("sushi.active_customers") in lineage.downstream
     assert lineage.columns == {fqn("raw.demographics"): {"zip": []}}
+
+
+def test_warehouse_reads_go_through_the_server(
+    server_url: str, copy_to_temp_path: t.Callable
+) -> None:
+    project = copy_to_temp_path("examples/sushi")[0]
+    ci = _client_context(project, server_url, CI_TOKEN)
+    ci.plan("prod", auto_apply=True, no_prompts=True, skip_tests=True)
+    remote = RemoteServerClient(server_url, CI_TOKEN)
+
+    df = ci.fetchdf("SELECT COUNT(*) AS n FROM sushi.customers")
+    assert df["n"][0] > 0
+
+    evaluated = ci.evaluate("sushi.customers", "2023-01-01", "2023-01-02", "2023-01-02", limit=3)
+    assert list(evaluated.columns) == ["customer_id", "status", "zip"] and len(evaluated) <= 3
+
+    with pytest.raises(SQLMeshError, match="Only queries"):
+        remote.fetchdf("DROP TABLE sushi.customers")
+
+    from sqlmesh.core.service.warehouse import TableDiffRequest
+
+    diff = remote.table_diff(
+        TableDiffRequest(source="sushi.customers", target="sushi.customers", on=["customer_id"])
+    )
+    assert not diff.added_columns and not diff.removed_columns
+    assert diff.stats["join_count"] == df["n"][0]
+
+
+def test_remote_test_connection_runs_unit_tests_on_the_server(
+    tmp_path: Path, copy_to_temp_path: t.Callable, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sqlmesh.server.main import create_app
+
+    monkeypatch.setenv("TEST_CI_TOKEN", CI_TOKEN)
+    monkeypatch.setenv("TEST_DEV_TOKEN", DEV_TOKEN)
+    config = _server_config(tmp_path / "warehouse.duckdb")
+    assert config.server
+    config.server.run_tests = True  # as if its test connection were Snowflake
+    project = copy_to_temp_path("examples/sushi")[0]
+    calls: t.List[str] = []
+
+    import sqlmesh.core.service.warehouse as warehouse
+
+    real = warehouse.run_tests
+    monkeypatch.setattr(
+        warehouse, "run_tests", lambda *a, **k: calls.append("server") or real(*a, **k)
+    )
+    with _Server(create_app(config)) as url:
+        result = _client_context(project, url, CI_TOKEN).test()
+    assert calls == ["server"]
+    assert result.testsRun > 0 and result.wasSuccessful()
+
+
+def test_local_test_connection_runs_unit_tests_on_the_client(
+    server_url: str, copy_to_temp_path: t.Callable, mocker
+) -> None:
+    project = copy_to_temp_path("examples/sushi")[0]
+    on_server = mocker.patch("sqlmesh.server.client.RemoteServerClient.run_tests")
+    result = _client_context(project, server_url, CI_TOKEN).test()
+    assert result.testsRun > 0 and result.wasSuccessful()
+    on_server.assert_not_called()

@@ -17,6 +17,9 @@ class Meta(PydanticModel):
     default_gateway: str
     default_catalogs: t.Dict[str, str] = {}
     """Each gateway's default catalog; clients normalize model names with it."""
+    remote_tests: bool = False
+    """Whether unit tests must run here, because the test connection is a remote database.
+    Otherwise clients run them in process on DuckDB."""
 
 
 class SnapshotIdsRequest(PydanticModel):

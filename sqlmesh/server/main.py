@@ -10,6 +10,7 @@ from sqlmesh.core.config import Config
 from sqlmesh.core.janitor import cleanup_expired_views, delete_expired_snapshots
 from sqlmesh.core.runner import Runtime
 from sqlmesh.core.service.auth import AllowAll, Authorizer
+from sqlmesh.core.service.warehouse import is_remote_test_connection
 from sqlmesh.core.service.service import JanitorRequest, Service
 from sqlmesh.server import API_VERSION
 from sqlmesh.server.models import Meta
@@ -72,8 +73,13 @@ def create_app(
         gateways=sorted(config.gateways),
         default_gateway=gateway or config.default_gateway_name,
         default_catalogs=service.runtime.default_catalogs,
+        remote_tests=(
+            config.server.run_tests
+            if config.server and config.server.run_tests is not None
+            else is_remote_test_connection(config, gateway)
+        ),
     )
-    return create_http_app(service, meta)
+    return create_http_app(service, meta, tests_config=config)
 
 
 def _janitor(runtime: Runtime, config: Config, request: JanitorRequest) -> None:

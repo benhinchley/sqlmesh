@@ -20,6 +20,7 @@ from sqlmesh.core.catalog import Lineage, ModelInfo, TableInfo
 from sqlmesh.core.environment import Environment, EnvironmentStatements, EnvironmentSummary
 from sqlmesh.core.plan.definition import EvaluatablePlan
 from sqlmesh.core.runner.compile import RunRequest
+from sqlmesh.core.service import warehouse
 from sqlmesh.core.service.jobs import JobInfo, UnitRecord
 from sqlmesh.core.service.service import JanitorRequest
 from sqlmesh.core.service.transport import ServerClient
@@ -38,7 +39,7 @@ from sqlmesh.utils.errors import (
 )
 
 if t.TYPE_CHECKING:
-    from sqlmesh.core.plan.definition import EvaluatablePlan as _Plan  # noqa: F401
+    import pandas as pd
 
 logger = logging.getLogger(__name__)
 
@@ -301,6 +302,31 @@ class RemoteServerClient(ServerClient):
                 logger.info("Lost the change feed, reconnecting", exc_info=ex)
                 time.sleep(RECONNECT_DELAY_S)
 
+    def fetchdf(self, sql: str, gateway: t.Optional[str] = None, limit: int = 1000) -> pd.DataFrame:
+        body = warehouse.FetchRequest(sql=sql, gateway=gateway, limit=limit)
+        return warehouse.Frame.parse_obj(
+            self._http.post("/v1/query/fetchdf", content=body.json())
+        ).to_df()
+
+    def evaluate(self, request: warehouse.EvaluateRequest) -> pd.DataFrame:
+        return warehouse.Frame.parse_obj(
+            self._http.post("/v1/query/evaluate", content=request.json())
+        ).to_df()
+
+    def table_diff(self, request: warehouse.TableDiffRequest) -> warehouse.TableDiffResult:
+        return warehouse.TableDiffResult.parse_obj(
+            self._http.post("/v1/table-diff", content=request.json())
+        )
+
+    def run_tests(
+        self, request: warehouse.TestsRequest, observer: t.Optional[events.Observer] = None
+    ) -> warehouse.TestsResult:
+        """Runs unit tests on the server's test connection and waits for their result."""
+        info = JobInfo.parse_obj(self._http.post("/v1/tests", content=request.json()))
+        info = self.follow(info.id, observer or (lambda _: None))
+        assert info.result is not None
+        return warehouse.TestsResult.parse_obj(info.result)
+
     def environment_tables(self, environment: str) -> t.List[TableInfo]:
         return [
             TableInfo.parse_obj(t) for t in self._http.get(f"/v1/environments/{environment}/tables")
@@ -326,6 +352,13 @@ class RemoteServerClient(ServerClient):
         return Lineage.parse_obj(
             self._http.get(f"/v1/catalog/lineage/{quote(name, safe='')}", **params)
         )
+
+    def invalidate_environment(
+        self, name: str, sync: bool = False, observer: t.Optional[events.Observer] = None
+    ) -> None:
+        data = self._http.post(f"/v1/environments/{name}:invalidate?sync={str(sync).lower()}")
+        if data:
+            self.follow(JobInfo.parse_obj(data).id, observer or (lambda _: None))
 
     def job(self, job_id: str) -> JobInfo:
         return JobInfo.parse_obj(self._http.get(f"/v1/jobs/{job_id}"))

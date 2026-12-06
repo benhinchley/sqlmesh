@@ -16,9 +16,11 @@ from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from sqlmesh.core import catalog
+from sqlmesh.core.config import Config
+from sqlmesh.core.service import warehouse
 from sqlmesh.core.plan.definition import EvaluatablePlan
 from sqlmesh.core.runner.compile import RunRequest
-from sqlmesh.core.service.auth import Action, AuthError, Identity
+from sqlmesh.core.service.auth import LOCAL, Action, AuthError, Identity
 from sqlmesh.core.service.checks import PlanConflictError, PlanIntegrityError
 from sqlmesh.core.service.jobs import Job
 from sqlmesh.core.service.service import JanitorRequest, Service
@@ -41,7 +43,7 @@ CHANGE_POLL_S = 1.0
 """How often a followed change feed reads state for new changes."""
 
 
-def create_app(service: Service, meta: Meta) -> FastAPI:
+def create_app(service: Service, meta: Meta, tests_config: t.Optional[Config] = None) -> FastAPI:
     app = FastAPI(title="SQLMesh server", version=meta.api_version)
     state = service.runtime.state_sync
 
@@ -175,6 +177,20 @@ def create_app(service: Service, meta: Meta) -> FastAPI:
         request = JanitorRequest(body.ignore_ttl, body.force_delete, body.environment)
         return _json(service.submit_janitor(request, who).info, status_code=202)
 
+    @app.post("/v1/environments/{name}:invalidate")
+    def invalidate_environment(
+        name: str, sync: bool = False, who: Identity = Depends(identity)
+    ) -> Response:
+        """Expires the environment now. With `sync`, also runs a janitor pass for it as a job
+        and returns that job; otherwise the next janitor pass drops its views."""
+        allowed("apply", name, who)
+        state.invalidate_environment(name)
+        if not sync:
+            return _json(None)
+        request = JanitorRequest(environment=name)
+        job = service.submit_janitor(request, LOCAL)
+        return _json(job.info, status_code=202)
+
     @app.get("/v1/jobs/{job_id}")
     def get_job(job_id: str, who: Identity = Depends(identity)) -> Response:
         allowed("read", None, who)
@@ -217,6 +233,40 @@ def create_app(service: Service, meta: Meta) -> FastAPI:
                     return
 
         return StreamingResponse(stream(), media_type="text/event-stream")
+
+    # Warehouse reads and unit tests, for clients without warehouse credentials.
+
+    @app.post("/v1/query/fetchdf")
+    async def fetchdf(body: warehouse.FetchRequest, who: Identity = Depends(identity)) -> Response:
+        allowed("query", None, who)
+        return _json(await asyncio.to_thread(warehouse.fetch, service.runtime, body))
+
+    @app.post("/v1/query/evaluate")
+    async def evaluate(request: Request, who: Identity = Depends(identity)) -> Response:
+        allowed("query", None, who)
+        body = warehouse.EvaluateRequest.parse_raw(await request.body())
+        return _json(await asyncio.to_thread(warehouse.evaluate, service.runtime, body))
+
+    @app.post("/v1/table-diff")
+    async def table_diff(
+        body: warehouse.TableDiffRequest, who: Identity = Depends(identity)
+    ) -> Response:
+        allowed("query", None, who)
+        return _json(await asyncio.to_thread(warehouse.table_diff, service.runtime, body))
+
+    @app.post("/v1/tests")
+    async def run_tests(request: Request, who: Identity = Depends(identity)) -> Response:
+        """Runs unit tests on this server's test connection as a job; its result is a
+        `TestsResult`."""
+        allowed("test", None, who)
+        if tests_config is None:
+            raise SQLMeshError("This server does not run unit tests.")
+        config = tests_config
+        body = warehouse.TestsRequest.parse_raw(await request.body())
+        job = service.submit(
+            "tests", lambda _: warehouse.run_tests(config, body).dict(), identity=who
+        )
+        return _json(job.info, status_code=202)
 
     # Read APIs over what SQLMesh deployed, for other tools.
 
