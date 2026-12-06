@@ -137,6 +137,7 @@ from sqlmesh.utils.config import print_config
 from sqlmesh.utils.windows import IS_WINDOWS, fix_windows_path
 
 if t.TYPE_CHECKING:
+    from sqlmesh.server.client import RemoteServerClient
     import pandas as pd
     from typing_extensions import Literal
 
@@ -649,6 +650,11 @@ class GenericContext(BaseContext, t.Generic[C]):
 
     @property
     def state_sync(self) -> StateSync:
+        if self._remote is not None:
+            raise SQLMeshError(
+                "This project's state is on the server at "
+                f"{self._remote.url}; this command needs direct state access."
+            )
         if not self._state_sync:
             self._state_sync = self._new_state_sync()
 
@@ -661,7 +667,21 @@ class GenericContext(BaseContext, t.Generic[C]):
 
     @property
     def state_reader(self) -> StateReader:
+        if self._remote is not None:
+            return self._remote.state_reader
         return self.state_sync
+
+    @cached_property
+    def _remote(self) -> t.Optional[RemoteServerClient]:
+        """The server in `server: { url: ... }`, which this context plans and applies through."""
+        server = self.config.server
+        if not server or not server.url:
+            return None
+        from sqlmesh.server.client import RemoteServerClient
+
+        client = RemoteServerClient(server.url, server.resolve_token(), server.timeout_s)
+        client.check_version()
+        return client
 
     def refresh(self) -> None:
         """Refresh all models that have been updated."""
@@ -729,6 +749,17 @@ class GenericContext(BaseContext, t.Generic[C]):
         """
         environment = environment or self.config.default_target_environment
         environment = Environment.sanitize_name(environment)
+        if self._remote is not None:
+            return self._run_remote(
+                environment,
+                start=start,
+                end=end,
+                execution_time=execution_time,
+                skip_janitor=skip_janitor,
+                ignore_cron=ignore_cron,
+                select_models=select_models,
+                no_auto_upstream=no_auto_upstream,
+            )
         if not skip_janitor and environment.lower() == c.PROD:
             self._run_janitor()
 
@@ -2202,6 +2233,47 @@ class GenericContext(BaseContext, t.Generic[C]):
         if self._state_sync:
             self._state_sync.close()
 
+    def _run_remote(
+        self,
+        environment: str,
+        *,
+        start: t.Optional[TimeLike],
+        end: t.Optional[TimeLike],
+        execution_time: t.Optional[TimeLike],
+        skip_janitor: bool,
+        ignore_cron: bool,
+        select_models: t.Optional[t.Collection[str]],
+        no_auto_upstream: bool,
+    ) -> CompletionStatus:
+        """`run` on the configured server: the server picks the snapshots and intervals."""
+        from sqlmesh.core.runner import RunRequest
+
+        if not skip_janitor and environment.lower() == c.PROD:
+            self._run_janitor()
+        selected = None
+        if select_models is not None:
+            env = self.state_reader.get_environment(environment)
+            if not env:
+                raise SQLMeshError(f"Environment '{environment}' was not found.")
+            snapshots = self.state_reader.get_snapshots(env.snapshots).values()
+            selected = self._select_models_for_run(select_models, no_auto_upstream, snapshots)
+        info = self._server.run(
+            RunRequest(
+                environment=environment,
+                start=start,
+                end=end,
+                execution_time=execution_time,
+                ignore_cron=ignore_cron,
+                selected_snapshots=selected,
+            ),
+            self._event_observer(),
+        )
+        assert info.result
+        status = CompletionStatus[info.result["completion_status"]]
+        if status.is_success:
+            self.console.log_success(f"Run finished for environment '{environment}'")
+        return status
+
     def _run(
         self,
         environment: str,
@@ -2269,7 +2341,7 @@ class GenericContext(BaseContext, t.Generic[C]):
     def _apply(self, plan: Plan, circuit_breaker: t.Optional[t.Callable[[], bool]]) -> None:
         from sqlmesh.core.config.scheduler import RunnerConfig
 
-        if not isinstance(self._scheduler, RunnerConfig):
+        if self._remote is None and not isinstance(self._scheduler, RunnerConfig):
             # A scheduler config from before runners brings its own plan evaluator.
             self._scheduler.create_plan_evaluator(self).evaluate(
                 plan.to_evaluatable(), circuit_breaker=circuit_breaker
@@ -2280,8 +2352,8 @@ class GenericContext(BaseContext, t.Generic[C]):
         self.console.start_plan_evaluation(evaluatable)
         analytics.collector.on_plan_apply_start(
             plan=evaluatable,
-            engine_type=self.snapshot_evaluator.adapter.dialect,
-            state_sync_type=self.state_sync.state_type(),
+            engine_type=self.config.dialect or "",
+            state_sync_type=self.state_reader.state_type(),
             scheduler_type=c.BUILTIN,
         )
         try:
@@ -2293,12 +2365,17 @@ class GenericContext(BaseContext, t.Generic[C]):
         else:
             analytics.collector.on_plan_apply_end(plan_id=evaluatable.plan_id)
         finally:
-            self.snapshot_evaluator.recycle()
+            if self._remote is None:
+                self.snapshot_evaluator.recycle()
             self.console.stop_plan_evaluation()
 
     @cached_property
     def _server(self) -> ServerClient:
-        """Where plans, runs and janitor passes go: a server in this process (local mode)."""
+        """Where plans, runs and janitor passes go: the configured server, or one in this
+        process (local mode)."""
+        if self._remote is not None:
+            return self._remote
+
         from sqlmesh.core.runner import Runtime
         from sqlmesh.core.service.service import Service
         from sqlmesh.core.service.transport import InProcessTransport
@@ -2328,9 +2405,7 @@ class GenericContext(BaseContext, t.Generic[C]):
 
         def resolve(snapshot_id: SnapshotId) -> Snapshot:
             if snapshot_id not in snapshots:
-                snapshots[snapshot_id] = self.state_reader.get_snapshots([snapshot_id])[
-                    snapshot_id
-                ]
+                snapshots[snapshot_id] = self.state_reader.get_snapshots([snapshot_id])[snapshot_id]
             return snapshots[snapshot_id]
 
         return ConsoleObserver(self.console, resolve)
@@ -2575,6 +2650,8 @@ class GenericContext(BaseContext, t.Generic[C]):
     @cached_property
     def default_catalog_per_gateway(self) -> t.Dict[str, str]:
         """Returns the default catalogs for each engine adapter."""
+        if self._remote is not None:
+            return self._remote.meta().default_catalogs
         return self._scheduler.get_default_catalog_per_gateway(self)
 
     @property
@@ -2687,7 +2764,7 @@ class GenericContext(BaseContext, t.Generic[C]):
     ) -> None:
         from sqlmesh.core.config.scheduler import RunnerConfig
 
-        if isinstance(self._scheduler, RunnerConfig):
+        if self._remote is not None or isinstance(self._scheduler, RunnerConfig):
             self._server.janitor(
                 JanitorRequest(ignore_ttl, force_delete, environment), self._event_observer()
             )

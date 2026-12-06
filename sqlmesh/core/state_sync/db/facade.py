@@ -451,6 +451,11 @@ class EngineAdapterStateSync(StateSync):
     def refresh_snapshot_intervals(self, snapshots: t.Collection[Snapshot]) -> t.List[Snapshot]:
         return self.interval_state.refresh_snapshot_intervals(snapshots)
 
+    def get_snapshot_intervals(
+        self, snapshots: t.Collection[SnapshotNameVersion]
+    ) -> t.List[SnapshotIntervals]:
+        return self.interval_state.get_snapshot_intervals(snapshots)
+
     def pending_restatements_since(
         self, name: str, version: str, interval: Interval, since_ts: int
     ) -> t.List[Interval]:

@@ -1,0 +1,205 @@
+import threading
+import time
+import typing as t
+from pathlib import Path
+
+import httpx
+import pytest
+
+from sqlmesh.core.config import Config, DuckDBConnectionConfig, GatewayConfig, ModelDefaultsConfig
+from sqlmesh.core.config.server import ServerConfig
+from sqlmesh.core.context import Context
+from sqlmesh.core.service.auth import AuthConfig, PolicyRule, TokenSource
+from sqlmesh.server.client import RemoteServerClient
+from sqlmesh.utils.errors import SQLMeshError
+
+pytestmark = pytest.mark.slow
+
+uvicorn = pytest.importorskip("uvicorn")
+
+CI_TOKEN = "ci-secret"
+DEV_TOKEN = "dev-secret"
+
+
+class _Server:
+    def __init__(self, app: t.Any):
+        self.server = uvicorn.Server(
+            uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning")
+        )
+        self.thread = threading.Thread(target=self.server.run, daemon=True)
+
+    def __enter__(self) -> str:
+        self.thread.start()
+        while not self.server.started:
+            time.sleep(0.05)
+        port = self.server.servers[0].sockets[0].getsockname()[1]
+        return f"http://127.0.0.1:{port}"
+
+    def __exit__(self, *args: t.Any) -> None:
+        self.server.should_exit = True
+        self.thread.join(timeout=10)
+
+
+def _server_config(db: Path) -> Config:
+    # The server's config: a warehouse and state, the runner, and auth. No model paths.
+    return Config(
+        gateways={"main": GatewayConfig(connection=DuckDBConnectionConfig(database=str(db)))},
+        default_gateway="main",
+        model_defaults=ModelDefaultsConfig(dialect="duckdb"),
+        server=ServerConfig(
+            auth=AuthConfig(
+                tokens={
+                    "ci": TokenSource(env="TEST_CI_TOKEN"),
+                    "dev": TokenSource(env="TEST_DEV_TOKEN"),
+                },
+                policy=[
+                    PolicyRule(environments=["prod"], allow=["ci"]),
+                    PolicyRule(environments=["pr_*", "dev_*"], allow=["ci", "dev"]),
+                ],
+                admins=["ci"],
+            )
+        ),
+    )
+
+
+def _client_context(project: Path, url: str, token: str) -> Context:
+    from examples.sushi.config import before_all  # type: ignore
+
+    # The client's config has no gateway credentials: only where the server is and a token.
+    config = Config(
+        model_defaults=ModelDefaultsConfig(dialect="duckdb"),
+        before_all=before_all,
+        server=ServerConfig(url=url, token=token),
+    )
+    return Context(paths=project, config=config)
+
+
+@pytest.fixture
+def server_url(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> t.Iterator[str]:
+    from sqlmesh.server.main import create_app
+
+    monkeypatch.setenv("TEST_CI_TOKEN", CI_TOKEN)
+    monkeypatch.setenv("TEST_DEV_TOKEN", DEV_TOKEN)
+    app = create_app(_server_config(tmp_path / "warehouse.duckdb"))
+    with _Server(app) as url:
+        yield url
+
+
+def test_ci_token_plans_and_applies_a_pr_environment(
+    server_url: str, copy_to_temp_path: t.Callable, tmp_path: Path
+) -> None:
+    project = copy_to_temp_path("examples/sushi")[0]
+
+    # CI deploys prod first; a PR then gets its own environment from the same server.
+    ci = _client_context(project, server_url, CI_TOKEN)
+    ci.plan("prod", auto_apply=True, no_prompts=True, skip_tests=True)
+
+    (project / "models" / "customers.sql").write_text(
+        (project / "models" / "customers.sql")
+        .read_text()
+        .replace("WHERE o.customer_id > 0", "WHERE o.customer_id > 1", 1)
+    )
+    pr = _client_context(project, server_url, CI_TOKEN)
+    plan = pr.plan("pr_42", auto_apply=True, no_prompts=True, skip_tests=True)
+    assert plan.directly_modified
+
+    remote = RemoteServerClient(server_url, CI_TOKEN)
+    env = remote.state_reader.get_environment("pr_42")
+    assert env and env.finalized_ts and env.plan_id == plan.plan_id
+
+    # The PR's views exist in the server's warehouse, which the client never connected to.
+    import duckdb
+
+    with duckdb.connect(str(tmp_path / "warehouse.duckdb")) as conn:
+        rows = conn.execute("SELECT COUNT(*) FROM sushi__pr_42.customers").fetchone()
+    assert rows and rows[0] > 0
+    assert pr._remote is not None and pr._state_sync is None
+
+
+def test_server_refuses_without_a_valid_token_or_policy(
+    server_url: str, copy_to_temp_path: t.Callable
+) -> None:
+    project = copy_to_temp_path("examples/sushi")[0]
+
+    response = httpx.get(f"{server_url}/v1/state/environments")
+    assert response.status_code == 401
+    response = httpx.get(
+        f"{server_url}/v1/state/environments", headers={"authorization": "Bearer nope"}
+    )
+    assert response.status_code == 401
+    assert httpx.get(f"{server_url}/v1/meta").status_code == 200
+
+    dev = _client_context(project, server_url, DEV_TOKEN)
+    with pytest.raises(SQLMeshError, match="may not apply environment 'prod'"):
+        dev.plan("prod", auto_apply=True, no_prompts=True, skip_tests=True)
+    assert RemoteServerClient(server_url, CI_TOKEN).state_reader.get_environment("prod") is None
+
+
+def test_tampered_plan_is_rejected_over_http(
+    server_url: str, copy_to_temp_path: t.Callable
+) -> None:
+    import json
+
+    project = copy_to_temp_path("examples/sushi")[0]
+    ci = _client_context(project, server_url, CI_TOKEN)
+    payload = json.loads(ci.plan("pr_1", no_prompts=True, skip_tests=True).to_evaluatable().json())
+    customers = next(s for s in payload["new_snapshots"] if s["name"].endswith('"customers"'))
+    customers["node"]["query"]["sql"] = "SELECT 1 AS customer_id"
+
+    response = httpx.post(
+        f"{server_url}/v1/plans",
+        content=json.dumps(payload),
+        headers={"authorization": f"Bearer {CI_TOKEN}", "content-type": "application/json"},
+    )
+    assert response.status_code == 422
+    assert response.json()["error_type"] == "PlanIntegrityError"
+
+
+def test_job_events_resume_and_units_report_results(
+    server_url: str, copy_to_temp_path: t.Callable
+) -> None:
+    from sqlmesh.core import events
+
+    project = copy_to_temp_path("examples/sushi")[0]
+    ci = _client_context(project, server_url, CI_TOKEN)
+    evaluatable = ci.plan("pr_7", no_prompts=True, skip_tests=True).to_evaluatable()
+
+    remote = RemoteServerClient(server_url, CI_TOKEN)
+    first: t.List[events.Event] = []
+    info = remote.apply(evaluatable, first.append)
+    assert info.status == "succeeded"
+
+    # A client that reattaches from event 5 sees exactly the rest of the stream.
+    rest: t.List[events.Event] = []
+    remote.follow(info.id, rest.append, after=5)
+    assert rest == first[5:]
+
+    units = remote.units(info.id)
+    evaluated = [u for u in units if u.unit_kind == "evaluate_snapshot"]
+    assert evaluated and all(u.status == "done" and u.batches for u in evaluated)
+    assert all(b.duration_ms is not None for u in evaluated for b in u.batches)
+
+
+def test_client_refuses_a_server_on_another_version(server_url: str, monkeypatch) -> None:
+    import sqlmesh._version
+
+    monkeypatch.setattr(sqlmesh._version, "__version__", "999.0.0")
+    with pytest.raises(SQLMeshError, match="same SQLMesh version"):
+        RemoteServerClient(server_url, CI_TOKEN).check_version()
+
+
+def test_server_does_not_use_context() -> None:
+    # `import sqlmesh` loads the Context module for its public API, so check what the server
+    # and service code import rather than what is loaded.
+    import ast
+
+    import sqlmesh
+
+    root = Path(sqlmesh.__file__).parent
+    files = [*(root / "server").glob("*.py"), *(root / "core" / "service").glob("*.py")]
+    for path in files:
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.ImportFrom):
+                names = {a.name for a in node.names}
+                assert node.module != "sqlmesh.core.context", path
+                assert not (node.module == "sqlmesh" and "Context" in names), path

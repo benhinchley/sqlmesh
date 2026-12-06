@@ -23,7 +23,7 @@ from sqlmesh.core.snapshot import (
     SnapshotNameVersion,
     SnapshotIdAndVersion,
 )
-from sqlmesh.core.snapshot.definition import Interval, SnapshotIntervals
+from sqlmesh.core.snapshot.definition import Interval, SnapshotIntervals, SnapshotNameVersion
 from sqlmesh.utils import major_minor
 from sqlmesh.utils.date import TimeLike
 from sqlmesh.utils.errors import SQLMeshError
@@ -132,6 +132,13 @@ class StateReader(abc.ABC):
         Returns:
             The updated snapshots.
         """
+
+    def get_snapshot_intervals(
+        self, snapshots: t.Collection[SnapshotNameVersion]
+    ) -> t.List[SnapshotIntervals]:
+        """The intervals recorded for each name and version, for snapshots the caller holds
+        that may not be in state, such as a plan's new snapshots on a planning client."""
+        raise NotImplementedError(f"{type(self).__name__} cannot read intervals by version.")
 
     def pending_restatements_since(
         self, name: str, version: str, interval: Interval, since_ts: int
@@ -596,5 +603,9 @@ def _create_delegate_method(name: str) -> t.Callable:
 
 
 DelegatingStateSync.__abstractmethods__ = frozenset()
-for name in {*StateSync.__abstractmethods__, "pending_restatements_since"}:
+for name in {
+    *StateSync.__abstractmethods__,
+    "pending_restatements_since",
+    "get_snapshot_intervals",
+}:
     setattr(DelegatingStateSync, name, _create_delegate_method(name))

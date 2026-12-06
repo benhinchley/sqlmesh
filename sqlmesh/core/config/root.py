@@ -37,6 +37,7 @@ from sqlmesh.core.config.linter import LinterConfig as LinterConfig
 from sqlmesh.core.config.plan import PlanConfig
 from sqlmesh.core.config.run import RunConfig
 from sqlmesh.core.config.dbt import DbtConfig
+from sqlmesh.core.config.server import ServerConfig
 from sqlmesh.core.config.scheduler import (
     BuiltInSchedulerConfig,
     SchedulerConfig,
@@ -147,6 +148,7 @@ class Config(BaseConfig):
         before_all: SQL statements or macros to be executed at the start of the `sqlmesh plan` and `sqlmesh run` commands.
         after_all: SQL statements or macros to be executed at the end of the `sqlmesh plan` and `sqlmesh run` commands.
         cache_dir: The directory to store the SQLMesh cache. Defaults to .cache in the project folder.
+        server: A SQLMesh server that plans and runs go through, or the auth policy of `sqlmesh server`.
     """
 
     gateways: GatewayDict = {"": GatewayConfig()}
@@ -193,6 +195,7 @@ class Config(BaseConfig):
     janitor: JanitorConfig = JanitorConfig()
     cache_dir: t.Optional[str] = None
     dbt: t.Optional[DbtConfig] = None
+    server: t.Optional[ServerConfig] = None
 
     _FIELD_UPDATE_STRATEGY: t.ClassVar[t.Dict[str, UpdateStrategy]] = {
         "gateways": UpdateStrategy.NESTED_UPDATE,

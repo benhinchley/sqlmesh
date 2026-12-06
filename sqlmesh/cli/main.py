@@ -40,7 +40,7 @@ SKIP_LOAD_COMMANDS = (
     "run",
     "table_name",
 )
-SKIP_CONTEXT_COMMANDS = ("init", "ui")
+SKIP_CONTEXT_COMMANDS = ("init", "ui", "server")
 LOCAL_ONLY_COMMANDS = ("format",)
 # Commands that are local-only when they're passed --local.
 OPTIONAL_LOCAL_COMMANDS = ("lint", "test")
@@ -1026,6 +1026,40 @@ def ui(ctx: click.Context, host: str, port: int, mode: str) -> None:
         log_level="info",
         timeout_keep_alive=300,
     )
+
+
+@cli.command("server")
+@click.option("--host", type=str, default="127.0.0.1", help="Bind to this host. Default: 127.0.0.1")
+@click.option("--port", type=int, default=8080, help="Bind to this port. Default: 8080")
+@click.pass_context
+@error_handler
+@cli_analytics
+def server(ctx: click.Context, host: str, port: int) -> None:
+    """Serve this project's state and warehouse over HTTP, for clients with `server:` config.
+
+    Reads only the project's config (gateways, state connection, scheduler and `server.auth`);
+    model files are never loaded, since clients send plans with full model definitions.
+    """
+    from sqlmesh.core.config import Config
+    from sqlmesh.core.config.loader import load_configs
+
+    try:
+        import uvicorn
+    except ModuleNotFoundError as e:
+        raise MissingDependencyError(
+            "Missing server dependencies. Run `pip install 'sqlmesh[web]'` to install them."
+        ) from e
+    from sqlmesh.server.main import create_app
+
+    params = ctx.parent.params if ctx.parent else {}
+    config = next(iter(load_configs(params.get("config"), Config, ctx.obj).values()))
+    if config.server and config.server.url:
+        raise click.ClickException("A server's config must not set `server.url`.")
+    if not (config.server and config.server.auth) and host not in ("127.0.0.1", "localhost"):
+        raise click.ClickException(
+            "Set `server.auth` before binding to a non-local host: without it every request is allowed."
+        )
+    uvicorn.run(create_app(config, params.get("gateway")), host=host, port=port, log_level="info")
 
 
 @cli.command("migrate")

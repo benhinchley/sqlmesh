@@ -61,6 +61,8 @@ class Runtime:
     """Workers for the parts of SQLMesh that still run their own pool, such as audits."""
     observer: t.Optional[Observer] = None
     """Receives every progress event. Defaults to rendering them on `console`."""
+    default_catalogs: t.Dict[str, str] = field(default_factory=dict)
+    """Each gateway's default catalog, which clients need to normalize model names."""
 
     @classmethod
     def from_config(
@@ -116,6 +118,7 @@ class Runtime:
             console=console,
             concurrent_tasks=concurrent_tasks,
             observer=observer,
+            default_catalogs=default_catalogs,
         )
 
     @classmethod
@@ -127,6 +130,7 @@ class Runtime:
             console=context.console,
             notification_target_manager=context.notification_target_manager,
             concurrent_tasks=context.concurrent_tasks,
+            default_catalogs=context.default_catalog_per_gateway,
         )
 
     def emit(self, event: Event) -> None:
