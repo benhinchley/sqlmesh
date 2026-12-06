@@ -138,6 +138,7 @@ from sqlmesh.utils.windows import IS_WINDOWS, fix_windows_path
 
 if t.TYPE_CHECKING:
     from sqlmesh.server.client import RemoteServerClient
+    from sqlmesh.server.models import Meta
     import pandas as pd
     from typing_extensions import Literal
 
@@ -1050,6 +1051,12 @@ class GenericContext(BaseContext, t.Generic[C]):
 
     @cached_property
     def default_catalog(self) -> t.Optional[str]:
+        if (
+            self._remote is not None
+            and self.selected_gateway not in self.default_catalog_per_gateway
+        ):
+            # A client without gateways plans for the server's default gateway.
+            return self.default_catalog_per_gateway.get(self._remote_meta.default_gateway)
         return self.default_catalog_per_gateway.get(self.selected_gateway)
 
     @python_api_analytics
@@ -2651,8 +2658,13 @@ class GenericContext(BaseContext, t.Generic[C]):
     def default_catalog_per_gateway(self) -> t.Dict[str, str]:
         """Returns the default catalogs for each engine adapter."""
         if self._remote is not None:
-            return self._remote.meta().default_catalogs
+            return self._remote_meta.default_catalogs
         return self._scheduler.get_default_catalog_per_gateway(self)
+
+    @cached_property
+    def _remote_meta(self) -> Meta:
+        assert self._remote is not None
+        return self._remote.meta()
 
     @property
     def concurrent_tasks(self) -> int:

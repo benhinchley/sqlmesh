@@ -11,10 +11,12 @@ from __future__ import annotations
 import logging
 import time
 import typing as t
+from urllib.parse import quote
 
 import httpx
 
 from sqlmesh.core import events
+from sqlmesh.core.catalog import Lineage, ModelInfo, TableInfo
 from sqlmesh.core.environment import Environment, EnvironmentStatements, EnvironmentSummary
 from sqlmesh.core.plan.definition import EvaluatablePlan
 from sqlmesh.core.runner.compile import RunRequest
@@ -24,6 +26,7 @@ from sqlmesh.core.service.transport import ServerClient
 from sqlmesh.core.snapshot import Snapshot, SnapshotId, SnapshotIdAndVersion, SnapshotIdLike
 from sqlmesh.core.snapshot.definition import SnapshotIntervals, SnapshotNameVersion
 from sqlmesh.core.state_sync.base import StateReader, Versions
+from sqlmesh.core.state_sync.db.change_events import ChangeEvent
 from sqlmesh.server import API_VERSION
 from sqlmesh.server.models import Meta
 from sqlmesh.utils import CorrelationId, major_minor
@@ -275,6 +278,54 @@ class RemoteServerClient(ServerClient):
     def janitor(self, request: JanitorRequest, observer: events.Observer) -> JobInfo:
         info = JobInfo.parse_obj(self._http.post("/v1/janitor", request._asdict()))
         return self.follow(info.id, observer)
+
+    def changes(self, after: int = 0, follow: bool = False) -> t.Iterator[ChangeEvent]:
+        """The project's change feed after cursor `after`. With `follow`, waits for new changes
+        and reconnects from the last one seen if the stream drops."""
+        cursor = after
+        while True:
+            try:
+                with self._http.stream("/v1/events", after=cursor, follow=follow) as response:
+                    if not response.is_success:
+                        response.read()
+                        _Http._check(response)
+                    for _, data, _ in _sse(response.iter_lines()):
+                        change = ChangeEvent.parse_raw(data)
+                        cursor = change.seq
+                        yield change
+                if not follow:
+                    return
+            except httpx.TransportError as ex:
+                if not follow:
+                    raise
+                logger.info("Lost the change feed, reconnecting", exc_info=ex)
+                time.sleep(RECONNECT_DELAY_S)
+
+    def environment_tables(self, environment: str) -> t.List[TableInfo]:
+        return [
+            TableInfo.parse_obj(t) for t in self._http.get(f"/v1/environments/{environment}/tables")
+        ]
+
+    def models(self, environment: str = "prod") -> t.List[ModelInfo]:
+        return [
+            ModelInfo.parse_obj(m)
+            for m in self._http.get("/v1/catalog/models", environment=environment)
+        ]
+
+    def model(self, name: str, environment: str = "prod") -> ModelInfo:
+        return ModelInfo.parse_obj(
+            self._http.get(f"/v1/catalog/models/{quote(name, safe='')}", environment=environment)
+        )
+
+    def lineage(
+        self, name: str, environment: str = "prod", column: t.Optional[str] = None
+    ) -> Lineage:
+        params: t.Dict[str, t.Any] = {"environment": environment}
+        if column is not None:
+            params["column"] = column
+        return Lineage.parse_obj(
+            self._http.get(f"/v1/catalog/lineage/{quote(name, safe='')}", **params)
+        )
 
     def job(self, job_id: str) -> JobInfo:
         return JobInfo.parse_obj(self._http.get(f"/v1/jobs/{job_id}"))

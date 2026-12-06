@@ -60,6 +60,7 @@ from sqlmesh.core.state_sync.common import (
 )
 from sqlmesh.core.state_sync.db.interval import IntervalState
 from sqlmesh.core.state_sync.db.lease import LeaseState
+from sqlmesh.core.state_sync.db.change_events import ChangeEvent, ChangeEventState
 from sqlmesh.core.state_sync.db.plan import PlanState
 from sqlmesh.core.state_sync.db.environment import EnvironmentState
 from sqlmesh.core.state_sync.db.snapshot import SnapshotState
@@ -100,6 +101,7 @@ class EngineAdapterStateSync(StateSync):
         self.version_state = VersionState(engine_adapter, schema=schema)
         self.lease_state = LeaseState(engine_adapter, schema=schema)
         self.plan_state = PlanState(engine_adapter, schema=schema)
+        self.change_event_state = ChangeEventState(engine_adapter, schema=schema)
         self.migrator = StateMigrator(
             engine_adapter,
             version_state=self.version_state,
@@ -147,6 +149,9 @@ class EngineAdapterStateSync(StateSync):
         snapshots = snapshots_by_id.values()
         if snapshots:
             self.snapshot_state.push_snapshots(snapshots)
+            self.change_event_state.append(
+                "snapshots_pushed", {"snapshots": [_sid(s) for s in snapshots]}
+            )
 
     @transactional()
     def promote(
@@ -238,6 +243,16 @@ class EngineAdapterStateSync(StateSync):
         removed = {existing_table_infos[name] for name in missing_models}.union(
             views_that_changed_location
         )
+        self.change_event_state.append(
+            "environment_promoted",
+            {
+                "snapshots": [_sid(s) for s in environment.snapshots],
+                "added": [_sid(s) for s in added_table_infos],
+                "removed": [_sid(s) for s in removed],
+            },
+            environment=environment.name,
+            plan_id=environment.plan_id,
+        )
 
         return PromotionResult(
             added=sorted(added_table_infos),
@@ -256,15 +271,23 @@ class EngineAdapterStateSync(StateSync):
             environment: The target environment to finalize.
         """
         self.environment_state.finalize(environment)
+        self.change_event_state.append(
+            "environment_finalized", {}, environment=environment.name, plan_id=environment.plan_id
+        )
 
     @transactional()
     def unpause_snapshots(
         self, snapshots: t.Collection[SnapshotInfoLike], unpaused_dt: TimeLike
     ) -> None:
         self.snapshot_state.unpause_snapshots(snapshots, unpaused_dt)
+        self.change_event_state.append(
+            "snapshots_unpaused", {"snapshots": [_sid(s) for s in snapshots]}
+        )
 
+    @transactional()
     def invalidate_environment(self, name: str, protect_prod: bool = True) -> None:
         self.environment_state.invalidate_environment(name, protect_prod)
+        self.change_event_state.append("environment_invalidated", {}, environment=name.lower())
 
     def get_expired_snapshots(
         self,
@@ -301,13 +324,38 @@ class EngineAdapterStateSync(StateSync):
         if batch and batch.expired_snapshot_ids:
             self.snapshot_state.delete_snapshots(batch.expired_snapshot_ids)
             self.interval_state.cleanup_intervals(batch.cleanup_tasks, batch.expired_snapshot_ids)
+            self.change_event_state.append(
+                "snapshots_expired",
+                {
+                    "snapshots": [_sid(s) for s in batch.expired_snapshot_ids],
+                    # Tables the janitor dropped before deleting these records.
+                    "dropped_tables": sorted(
+                        {
+                            name
+                            for task in batch.cleanup_tasks
+                            if task.snapshot.is_model and not task.snapshot.is_symbolic
+                            for name in (
+                                [task.snapshot.table_name(is_deployable=False)]
+                                + ([] if task.dev_table_only else [task.snapshot.table_name()])
+                            )
+                        }
+                    ),
+                },
+            )
 
     @transactional()
     def delete_expired_environments(
         self, current_ts: t.Optional[int] = None, name: t.Optional[str] = None
     ) -> t.List[EnvironmentSummary]:
         current_ts = current_ts or now_timestamp()
-        return self.environment_state.delete_expired_environments(current_ts=current_ts, name=name)
+        deleted = self.environment_state.delete_expired_environments(
+            current_ts=current_ts, name=name
+        )
+        if deleted:
+            self.change_event_state.append(
+                "environments_expired", {"environments": [e.name for e in deleted]}
+            )
+        return deleted
 
     def delete_snapshots(self, snapshot_ids: t.Iterable[SnapshotIdLike]) -> None:
         self.snapshot_state.delete_snapshots(snapshot_ids)
@@ -329,6 +377,8 @@ class EngineAdapterStateSync(StateSync):
             self.lease_state.leases_table,
             self.lease_state.keys_table,
             self.plan_state.plans_table,
+            self.change_event_state.events_table,
+            self.change_event_state.seq_table,
             self.version_state.versions_table,
         ):
             self.engine_adapter.drop_table(table)
@@ -435,6 +485,16 @@ class EngineAdapterStateSync(StateSync):
                 intervals_to_insert.append(snapshot_intervals)
         if intervals_to_insert:
             self.interval_state.add_snapshots_intervals(intervals_to_insert)
+            recorded = [i for i in intervals_to_insert if i.intervals or i.dev_intervals]
+            dirty = [i for i in intervals_to_insert if i.pending_restatement_intervals]
+            if recorded:
+                self.change_event_state.append(
+                    "intervals_recorded", {"intervals": [_intervals(i) for i in recorded]}
+                )
+            if dirty:
+                self.change_event_state.append(
+                    "intervals_marked_dirty", {"intervals": [_intervals(i) for i in dirty]}
+                )
 
     @transactional()
     def remove_intervals(
@@ -443,6 +503,16 @@ class EngineAdapterStateSync(StateSync):
         remove_shared_versions: bool = False,
     ) -> None:
         self.interval_state.remove_intervals(snapshot_intervals, remove_shared_versions)
+        self.change_event_state.append(
+            "intervals_removed",
+            {
+                "intervals": [
+                    {"name": s.name, "version": s.version, "interval": list(interval)}
+                    for s, interval in snapshot_intervals
+                ],
+                "remove_shared_versions": remove_shared_versions,
+            },
+        )
 
     @transactional()
     def compact_intervals(self) -> None:
@@ -455,6 +525,9 @@ class EngineAdapterStateSync(StateSync):
         self, snapshots: t.Collection[SnapshotNameVersion]
     ) -> t.List[SnapshotIntervals]:
         return self.interval_state.get_snapshot_intervals(snapshots)
+
+    def get_change_events(self, after: int = 0, limit: int = 1000) -> t.List[ChangeEvent]:
+        return self.change_event_state.read(after, limit)
 
     def pending_restatements_since(
         self, name: str, version: str, interval: Interval, since_ts: int
@@ -653,6 +726,15 @@ class EngineAdapterStateSync(StateSync):
     def _transaction(self) -> t.Iterator[None]:
         with self.engine_adapter.transaction():
             yield
+
+
+def _sid(snapshot: SnapshotIdLike) -> t.Dict[str, str]:
+    snapshot_id = snapshot.snapshot_id
+    return {"name": snapshot_id.name, "identifier": snapshot_id.identifier}
+
+
+def _intervals(intervals: SnapshotIntervals) -> t.Dict[str, t.Any]:
+    return intervals.dict(exclude_none=True, exclude_defaults=True)
 
 
 def _remove_partial_intervals(

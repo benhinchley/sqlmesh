@@ -15,6 +15,7 @@ import typing as t
 from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
+from sqlmesh.core import catalog
 from sqlmesh.core.plan.definition import EvaluatablePlan
 from sqlmesh.core.runner.compile import RunRequest
 from sqlmesh.core.service.auth import Action, AuthError, Identity
@@ -36,6 +37,8 @@ from sqlmesh.utils.pydantic import PydanticModel
 
 EVENT_POLL_S = 1.0
 """How long one wait for a job's next event lasts before the stream checks the client."""
+CHANGE_POLL_S = 1.0
+"""How often a followed change feed reads state for new changes."""
 
 
 def create_app(service: Service, meta: Meta) -> FastAPI:
@@ -212,6 +215,64 @@ def create_app(service: Service, meta: Meta) -> FastAPI:
                     return
                 if await request.is_disconnected():
                     return
+
+        return StreamingResponse(stream(), media_type="text/event-stream")
+
+    # Read APIs over what SQLMesh deployed, for other tools.
+
+    @app.get("/v1/environments/{name}/tables")
+    def environment_tables(name: str, who: Identity = Depends(identity)) -> Response:
+        allowed("read", None, who)
+        return _json(catalog.environment_tables(state, name))
+
+    @app.get("/v1/catalog/models")
+    def catalog_models(environment: str = "prod", who: Identity = Depends(identity)) -> Response:
+        allowed("read", None, who)
+        return _json(catalog.deployed_models(state, environment))
+
+    @app.get("/v1/catalog/models/{name:path}")
+    def catalog_model(
+        name: str, environment: str = "prod", who: Identity = Depends(identity)
+    ) -> Response:
+        allowed("read", None, who)
+        return _json(catalog.deployed_model(state, name, environment))
+
+    @app.get("/v1/catalog/lineage/{name:path}")
+    def catalog_lineage(
+        name: str,
+        environment: str = "prod",
+        column: t.Optional[str] = None,
+        who: Identity = Depends(identity),
+    ) -> Response:
+        allowed("read", None, who)
+        return _json(catalog.model_lineage(state, name, environment, column))
+
+    @app.get("/v1/events")
+    async def change_events(
+        request: Request,
+        after: int = 0,
+        follow: bool = True,
+        who: Identity = Depends(identity),
+    ) -> StreamingResponse:
+        """The project's change feed as SSE, each message's `id` its `seq`. Resume with
+        `after` (or `Last-Event-ID`). With `follow=false` the stream ends once caught up."""
+        allowed("read", None, who)
+        last_event_id = request.headers.get("last-event-id")
+        cursor = int(last_event_id) if last_event_id else after
+
+        async def stream() -> t.AsyncIterator[str]:
+            position = cursor
+            while True:
+                batch = await asyncio.to_thread(state.get_change_events, position)
+                for change in batch:
+                    yield f"id: {change.seq}\nevent: change\ndata: {change.json()}\n\n"
+                    position = change.seq
+                if not batch:
+                    if not follow:
+                        return
+                    if await request.is_disconnected():
+                        return
+                    await asyncio.sleep(CHANGE_POLL_S)
 
         return StreamingResponse(stream(), media_type="text/event-stream")
 

@@ -4591,3 +4591,59 @@ def test_put_and_get_plan(state_sync: EngineAdapterStateSync, snapshots: t.List[
     stored = state_sync.get_plan("plan_a")
     assert stored and stored.skip_backfill
     assert state_sync.get_plan("plan_b") is None
+
+
+def test_change_feed_records_a_plan_in_order_and_resumes_from_a_cursor(
+    init_and_plan_context: t.Callable,
+):
+    context, plan = init_and_plan_context("examples/sushi")
+    context.apply(plan)
+    state = context.state_sync
+
+    changes = state.get_change_events()
+    kinds = [c.kind for c in changes]
+    assert [c.seq for c in changes] == list(range(1, len(changes) + 1))
+    # A plan pushes its snapshots, fills intervals, then promotes and finalizes prod.
+    assert kinds.index("snapshots_pushed") < kinds.index("intervals_recorded")
+    assert kinds.index("intervals_recorded") < kinds.index("environment_promoted")
+    assert kinds[-1] == "environment_finalized"
+    promoted = next(c for c in changes if c.kind == "environment_promoted")
+    assert promoted.environment == "prod" and promoted.plan_id == plan.plan_id
+    recorded = {
+        i["name"] for c in changes if c.kind == "intervals_recorded" for i in c.data["intervals"]
+    }
+    assert '"memory"."sushi"."orders"' in recorded
+
+    cursor = changes[-1].seq
+    assert state.get_change_events(after=cursor) == []
+    context.invalidate_environment("dev_missing")
+    later = state.get_change_events(after=cursor)
+    assert [(c.seq, c.kind, c.environment) for c in later] == [
+        (cursor + 1, "environment_invalidated", "dev_missing")
+    ]
+    assert state.get_change_events(after=cursor - 1)[0] == changes[-1]
+
+
+def test_change_event_is_rolled_back_with_its_write(state_sync: EngineAdapterStateSync, mocker):
+    before = state_sync.get_change_events()
+    mocker.patch.object(
+        state_sync.environment_state,
+        "finalize",
+        side_effect=RuntimeError("write failed"),
+    )
+    env = Environment(
+        name="dev",
+        snapshots=[],
+        start_at="2022-01-01",
+        end_at="2022-01-01",
+        plan_id="p",
+    )
+    with pytest.raises(RuntimeError):
+        state_sync.finalize(env)
+    assert state_sync.get_change_events() == before
+
+    mocker.patch.object(
+        state_sync.change_event_state, "append", side_effect=RuntimeError("feed write failed")
+    )
+    with pytest.raises(RuntimeError):
+        state_sync.invalidate_environment("dev")

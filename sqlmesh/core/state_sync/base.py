@@ -140,6 +140,10 @@ class StateReader(abc.ABC):
         that may not be in state, such as a plan's new snapshots on a planning client."""
         raise NotImplementedError(f"{type(self).__name__} cannot read intervals by version.")
 
+    def get_change_events(self, after: int = 0, limit: int = 1000) -> t.List[t.Any]:
+        """State changes after cursor `after`, oldest first, as `ChangeEvent`s."""
+        raise NotImplementedError(f"{type(self).__name__} keeps no change feed.")
+
     def pending_restatements_since(
         self, name: str, version: str, interval: Interval, since_ts: int
     ) -> t.List[Interval]:
@@ -607,5 +611,6 @@ for name in {
     *StateSync.__abstractmethods__,
     "pending_restatements_since",
     "get_snapshot_intervals",
+    "get_change_events",
 }:
     setattr(DelegatingStateSync, name, _create_delegate_method(name))

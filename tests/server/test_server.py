@@ -203,3 +203,58 @@ def test_server_does_not_use_context() -> None:
                 names = {a.name for a in node.names}
                 assert node.module != "sqlmesh.core.context", path
                 assert not (node.module == "sqlmesh" and "Context" in names), path
+
+
+def test_change_feed_over_http_resumes_from_a_cursor(
+    server_url: str, copy_to_temp_path: t.Callable
+) -> None:
+    project = copy_to_temp_path("examples/sushi")[0]
+    remote = RemoteServerClient(server_url, CI_TOKEN)
+    assert list(remote.changes()) == []
+
+    ci = _client_context(project, server_url, CI_TOKEN)
+    plan = ci.plan("pr_9", auto_apply=True, no_prompts=True, skip_tests=True)
+
+    changes = list(remote.changes())
+    assert changes[-1].kind == "environment_finalized"
+    assert changes[-1].environment == "pr_9" and changes[-1].plan_id == plan.plan_id
+    middle = changes[len(changes) // 2].seq
+    assert list(remote.changes(after=middle)) == [c for c in changes if c.seq > middle]
+
+
+def test_read_apis_serve_tables_freshness_catalog_and_lineage(
+    server_url: str, copy_to_temp_path: t.Callable
+) -> None:
+    project = copy_to_temp_path("examples/sushi")[0]
+    _client_context(project, server_url, CI_TOKEN).plan(
+        "prod", auto_apply=True, no_prompts=True, skip_tests=True
+    )
+    remote = RemoteServerClient(server_url, CI_TOKEN)
+
+    # Names carry the server's default catalog: its DuckDB file is warehouse.duckdb.
+    catalog = remote.meta().default_catalogs["main"]
+    assert catalog == "warehouse"
+
+    def fqn(name: str) -> str:
+        return ".".join(f'"{p}"' for p in [catalog, *name.split(".")])
+
+    tables = {t.name: t for t in remote.environment_tables("prod")}
+    orders = tables[fqn("sushi.orders")]
+    assert orders.view == f"{catalog}.sushi.orders"
+    assert orders.table.startswith(f"{catalog}.sqlmesh__sushi.sushi__orders__")
+    assert orders.interval_end and orders.last_altered_ts and orders.missing_intervals == 0
+
+    customers = remote.model(fqn("sushi.customers"))
+    assert customers.owner == "jen" and customers.kind == "FULL"
+    assert [c.name for c in customers.columns] == ["customer_id", "status", "zip"]
+    assert customers.environments.keys() == {"prod"} and customers.sql
+    assert remote.model("sushi.customers").name == customers.name
+    # Models without a table of their own (external, embedded) are in the catalog too.
+    models = {m.name: m for m in remote.models()}
+    assert set(tables) < set(models)
+    assert {models[n].kind for n in set(models) - set(tables)} == {"EXTERNAL", "EMBEDDED"}
+
+    lineage = remote.lineage("sushi.customers", column="zip")
+    assert fqn("sushi.orders") in lineage.upstream
+    assert fqn("sushi.active_customers") in lineage.downstream
+    assert lineage.columns == {fqn("raw.demographics"): {"zip": []}}
