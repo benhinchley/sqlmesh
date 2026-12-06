@@ -11,7 +11,7 @@ from sqlmesh.core.runner import LocalRunner, Runner, RunRequest, Runtime, WorkGr
 from sqlmesh.core.runner.units import EvaluateSnapshot
 from sqlmesh.utils import CompletionStatus
 from sqlmesh.utils.date import to_timestamp
-from sqlmesh.utils.errors import ConfigError
+from sqlmesh.utils.errors import ConfigError, PlanError
 from tests.conftest import push_plan
 
 pytestmark = pytest.mark.slow
@@ -76,6 +76,34 @@ def test_local_runner_matches_built_in_run(init_and_plan_context: t.Callable, mo
     # Executing the same graph again finds every batch recorded and does no work.
     assert LocalRunner(runtime).execute_graph(graph) == CompletionStatus.SUCCESS
     assert _outcome(context) == expected
+
+
+def test_first_dev_plan_before_upstream_starts_creates_every_table(copy_to_temp_path, mocker):
+    # sushi.orders starts "1 week ago", so a first plan for 2023 has nothing to fill for it, but
+    # sushi.customers is created from it and the dev view for sushi.items points at its table.
+    context = Context(paths=copy_to_temp_path("examples/sushi"), config="test_config")
+    context.plan("dev", start="2023-01-01", end="2023-01-03", auto_apply=True, no_prompts=True)
+
+    env = context.state_sync.get_environment("dev")
+    assert env
+    for snapshot in context.state_sync.get_snapshots(env.snapshots).values():
+        if snapshot.is_model and not snapshot.is_symbolic:
+            assert context.engine_adapter.table_exists(
+                snapshot.table_name(is_deployable=False)
+            ) or context.engine_adapter.table_exists(snapshot.table_name()), snapshot.name
+    assert context.fetchdf("SELECT COUNT(*) AS n FROM sushi__dev.customers")["n"][0] == 0
+
+
+def test_plan_error_names_the_failed_unit_and_its_cause(init_and_plan_context: t.Callable, mocker):
+    context, plan = init_and_plan_context("examples/sushi")
+    mocker.patch(
+        "sqlmesh.core.snapshot.evaluator.SnapshotEvaluator.evaluate",
+        side_effect=RuntimeError("warehouse said no"),
+    )
+    with pytest.raises(PlanError, match="warehouse said no") as error:
+        context.apply(plan)
+    assert "evaluate_snapshot" in str(error.value)
+    assert isinstance(error.value.__cause__, RuntimeError)
 
 
 def test_units_are_preempted_when_a_plan_lands(init_and_plan_context: t.Callable):

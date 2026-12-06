@@ -193,11 +193,15 @@ def _add_backfill(
     root_ids: t.List[str],
     triggers: t.Optional[t.Dict[SnapshotId, t.List[SnapshotId]]] = None,
     is_restatement: bool = False,
+    create_new: t.Optional[t.Set[SnapshotId]] = None,
 ) -> None:
     """Adds CreateTable and EvaluateSnapshot units for the given missing intervals.
 
     Shared by runs and plans. `candidates` are the snapshots whose DAG is evaluated; every
-    unit added waits for the units in `root_ids`.
+    unit added waits for the units in `root_ids`. Every model in that DAG listed in
+    `create_new` gets a CreateTable, even one with nothing to fill: a plan's views and its
+    children's creates read those tables, and a new model whose start is after the plan's end
+    has no intervals. A CreateTable whose table exists does nothing.
     """
     snapshot_dag = snapshots_to_dag(scheduler.snapshots.values()).subdag(
         *{s.snapshot_id for s in candidates}
@@ -213,8 +217,18 @@ def _add_backfill(
     # compiling reads no warehouse metadata. Every candidate may need a table.
     to_create = {
         s.snapshot_id
-        for s in candidates
-        if (not graph.deployability_index.is_representative(s) or s in batched_intervals)
+        for s in (scheduler.snapshots[s_id] for s_id in snapshot_dag)
+        if (
+            # An earlier backfill stage of the same plan may already create it.
+            (
+                s.snapshot_id in (create_new or ())
+                and f"create:{s.name}:{s.identifier}" not in graph.units
+            )
+            or (
+                s in candidates
+                and (not graph.deployability_index.is_representative(s) or s in batched_intervals)
+            )
+        )
         and s.is_model
         and not s.is_symbolic
     }
@@ -343,6 +357,7 @@ def compile_plan(
                 candidates=candidates,
                 root_ids=previous,
                 is_restatement=bool(plan.restatements),
+                create_new={s.snapshot_id for s in plan.new_snapshots},
             )
         else:
             unit = _stage_unit(stage, f"{index}:{to_snake_case(name)}", plan)

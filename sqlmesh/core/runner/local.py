@@ -76,7 +76,7 @@ class LocalRunner(Runner):
                 ):
                     errors, _ = self._walk(graph, phase.units, circuit_breaker)
                     if errors:
-                        raise PlanError("Plan application failed.")
+                        raise _plan_error(errors, graph)
                     continue
                 for unit_id in phase.units:
                     result = execute(graph.units[unit_id], graph, self.runtime)
@@ -176,6 +176,19 @@ class LocalRunner(Runner):
             logger.info(str(error), exc_info=error)
         console.log_failed_models([_for_console(e, graph) for e in errors])
         return errors, skipped
+
+
+def _plan_error(errors: t.List[NodeExecutionFailedError[str]], graph: WorkGraph) -> PlanError:
+    """A plan error that names each failed unit's snapshot and the error underneath."""
+    lines = []
+    for error in errors:
+        unit = graph.units[error.node]
+        name = getattr(getattr(unit, "snapshot", None), "name", None) or error.node
+        cause = error.__cause__
+        lines.append(f"  {unit.kind} {name}: {type(cause).__name__}: {cause}".rstrip())
+    plan_error = PlanError("Plan application failed:\n" + "\n".join(lines))
+    plan_error.__cause__ = errors[0].__cause__
+    return plan_error
 
 
 def _batches_per_snapshot(
