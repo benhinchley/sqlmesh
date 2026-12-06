@@ -284,7 +284,12 @@ def push_plan(context: Context, plan: Plan) -> None:
     runtime = Runtime.from_context(context)
     evaluatable_plan = plan.to_evaluatable().copy(update={"skip_backfill": True})
     runtime.put_plan(evaluatable_plan)
-    graph = compile_plan(evaluatable_plan, runtime)
+    graph = compile_plan(
+        evaluatable_plan,
+        runtime.state_sync,
+        default_catalog=runtime.default_catalog,
+        signals=runtime.signal_checks(),
+    )
     graph.deployability_index = DeployabilityIndex.create(context.snapshots.values())
     kinds = (
         units.PushSnapshots,

@@ -25,6 +25,7 @@ from datetime import datetime
 
 from sqlmesh.core.console import Console, get_console
 from sqlmesh.core.engine_adapter import EngineAdapter
+from sqlmesh.core.plan.definition import EvaluatablePlan
 from sqlmesh.core.environment import Environment, EnvironmentStatements, EnvironmentSummary
 from sqlmesh.core.snapshot import (
     Snapshot,
@@ -59,6 +60,7 @@ from sqlmesh.core.state_sync.common import (
 )
 from sqlmesh.core.state_sync.db.interval import IntervalState
 from sqlmesh.core.state_sync.db.lease import LeaseState
+from sqlmesh.core.state_sync.db.plan import PlanState
 from sqlmesh.core.state_sync.db.environment import EnvironmentState
 from sqlmesh.core.state_sync.db.snapshot import SnapshotState
 from sqlmesh.core.state_sync.db.version import VersionState
@@ -97,6 +99,7 @@ class EngineAdapterStateSync(StateSync):
         self.snapshot_state = SnapshotState(engine_adapter, schema=schema, cache_dir=cache_dir)
         self.version_state = VersionState(engine_adapter, schema=schema)
         self.lease_state = LeaseState(engine_adapter, schema=schema)
+        self.plan_state = PlanState(engine_adapter, schema=schema)
         self.migrator = StateMigrator(
             engine_adapter,
             version_state=self.version_state,
@@ -325,6 +328,7 @@ class EngineAdapterStateSync(StateSync):
             self.interval_state.intervals_table,
             self.lease_state.leases_table,
             self.lease_state.keys_table,
+            self.plan_state.plans_table,
             self.version_state.versions_table,
         ):
             self.engine_adapter.drop_table(table)
@@ -337,6 +341,13 @@ class EngineAdapterStateSync(StateSync):
         """Resets the state store to the state when it was first initialized."""
         self.remove_state()
         self.migrate(default_catalog)
+
+    @transactional()
+    def put_plan(self, plan: EvaluatablePlan) -> None:
+        self.plan_state.put_plan(plan)
+
+    def get_plan(self, plan_id: str) -> t.Optional[EvaluatablePlan]:
+        return self.plan_state.get_plan(plan_id)
 
     @transactional()
     def update_auto_restatements(

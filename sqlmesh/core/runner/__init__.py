@@ -7,6 +7,7 @@ Provisional: these interfaces may change between releases.
 from sqlmesh.core.runner.base import Runner as Runner
 from sqlmesh.core.runner.compile import (
     RunRequest as RunRequest,
+    SignalChecks as SignalChecks,
     compile_plan as compile_plan,
     compile_run as compile_run,
 )

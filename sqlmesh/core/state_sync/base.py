@@ -35,6 +35,9 @@ from sqlmesh.core.state_sync.common import (
     ExpiredBatchRange,
 )
 
+if t.TYPE_CHECKING:
+    from sqlmesh.core.plan.definition import EvaluatablePlan
+
 logger = logging.getLogger(__name__)
 
 
@@ -209,22 +212,16 @@ class StateReader(abc.ABC):
         """Returns the type of state sync."""
 
     @abc.abstractmethod
-    def update_auto_restatements(
-        self, next_auto_restatement_ts: t.Dict[SnapshotNameVersion, t.Optional[int]]
-    ) -> None:
-        """Updates the next auto restatement timestamp for the snapshots.
-
-        Args:
-            next_auto_restatement_ts: A dictionary of snapshot name / version pairs to the next auto restatement timestamp.
-        """
-
-    @abc.abstractmethod
     def get_environment_statements(self, environment: str) -> t.List[EnvironmentStatements]:
         """Fetches environment statements from the environment_statements table.
 
         Returns:
             A list of the Environment Statements.
         """
+
+    @abc.abstractmethod
+    def get_plan(self, plan_id: str) -> t.Optional[EvaluatablePlan]:
+        """Fetches a plan stored with `put_plan`, or None if no plan has this ID."""
 
     def get_versions(self, validate: bool = True) -> Versions:
         """Get the current versions of the SQLMesh schema and libraries.
@@ -301,14 +298,6 @@ class StateReader(abc.ABC):
         """
 
     @abc.abstractmethod
-    def export(self, environment_names: t.Optional[t.List[str]] = None) -> StateStream:
-        """Export the contents of this StateSync as a StateStream
-
-        Args:
-            environment_names: An optional list of environment names to export. If not specified, all environments will be exported.
-        """
-
-    @abc.abstractmethod
     def get_expired_snapshots(
         self,
         *,
@@ -344,8 +333,11 @@ class StateReader(abc.ABC):
         """
 
 
-class StateSync(StateReader, abc.ABC):
-    """Abstract base class for snapshot and environment state management."""
+class StateWriter(abc.ABC):
+    """Abstract base class for writes to snapshot, interval and environment state.
+
+    Runtimes write state through this when units run. Clients that only plan never need it.
+    """
 
     @abc.abstractmethod
     def push_snapshots(self, snapshots: t.Iterable[Snapshot]) -> None:
@@ -396,10 +388,6 @@ class StateSync(StateReader, abc.ABC):
             name: The name of the environment to invalidate.
             protect_prod: If True, prevents invalidation of the production environment.
         """
-
-    @abc.abstractmethod
-    def remove_state(self, including_backup: bool = False) -> None:
-        """Removes the state store objects."""
 
     @abc.abstractmethod
     def remove_intervals(
@@ -480,26 +468,6 @@ class StateSync(StateReader, abc.ABC):
         """
 
     @abc.abstractmethod
-    def compact_intervals(self) -> None:
-        """Compacts intervals for all snapshots.
-
-        Compaction process involves merging of existing interval records into new records and
-        then deleting the old ones.
-        """
-
-    @abc.abstractmethod
-    def migrate(
-        self,
-        skip_backup: bool = False,
-        promoted_snapshots_only: bool = True,
-    ) -> None:
-        """Migrate the state sync to the latest SQLMesh / SQLGlot version."""
-
-    @abc.abstractmethod
-    def rollback(self) -> None:
-        """Rollback to previous backed up state."""
-
-    @abc.abstractmethod
     def add_snapshots_intervals(self, snapshots_intervals: t.Sequence[SnapshotIntervals]) -> None:
         """Add snapshot intervals to state
 
@@ -541,6 +509,62 @@ class StateSync(StateReader, abc.ABC):
         self.add_snapshots_intervals([snapshot_intervals])
 
     @abc.abstractmethod
+    def update_auto_restatements(
+        self, next_auto_restatement_ts: t.Dict[SnapshotNameVersion, t.Optional[int]]
+    ) -> None:
+        """Updates the next auto restatement timestamp for the snapshots.
+
+        Args:
+            next_auto_restatement_ts: A dictionary of snapshot name / version pairs to the next auto restatement timestamp.
+        """
+
+    @abc.abstractmethod
+    def put_plan(self, plan: EvaluatablePlan) -> None:
+        """Stores a plan, keyed by its `plan_id`, so units can read it through `get_plan`.
+
+        Storing a plan whose ID is already stored replaces it.
+        """
+
+
+class StateAdmin(abc.ABC):
+    """Abstract base class for maintenance of the state store itself.
+
+    Only needed where migrations run, never by a client that plans.
+    """
+
+    @abc.abstractmethod
+    def remove_state(self, including_backup: bool = False) -> None:
+        """Removes the state store objects."""
+
+    @abc.abstractmethod
+    def compact_intervals(self) -> None:
+        """Compacts intervals for all snapshots.
+
+        Compaction process involves merging of existing interval records into new records and
+        then deleting the old ones.
+        """
+
+    @abc.abstractmethod
+    def migrate(
+        self,
+        skip_backup: bool = False,
+        promoted_snapshots_only: bool = True,
+    ) -> None:
+        """Migrate the state sync to the latest SQLMesh / SQLGlot version."""
+
+    @abc.abstractmethod
+    def rollback(self) -> None:
+        """Rollback to previous backed up state."""
+
+    @abc.abstractmethod
+    def export(self, environment_names: t.Optional[t.List[str]] = None) -> StateStream:
+        """Export the contents of this StateSync as a StateStream
+
+        Args:
+            environment_names: An optional list of environment names to export. If not specified, all environments will be exported.
+        """
+
+    @abc.abstractmethod
     def import_(self, stream: StateStream, clear: bool = True) -> None:
         """
         Replace the existing state with the state contained in the StateStream
@@ -549,6 +573,14 @@ class StateSync(StateReader, abc.ABC):
             stream: The stream of new state
             clear: Whether or not to clear existing state before inserting state from the stream
         """
+
+
+class StateBackend(StateReader, StateWriter, abc.ABC):
+    """The state a runtime reads and writes while units run."""
+
+
+class StateSync(StateBackend, StateAdmin, abc.ABC):
+    """Abstract base class for snapshot and environment state management."""
 
 
 class DelegatingStateSync(StateSync):

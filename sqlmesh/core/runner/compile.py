@@ -1,18 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 """Turns a run request or a plan into a work graph without executing anything.
 
-Compiling writes nothing to state. Auto-restatement is computed in memory and recorded
-by a `RecordAutoRestatements` unit at the root of the graph.
+Compiling only reads state, through a `StateReader`, and writes nothing to it.
+Auto-restatement is computed in memory and recorded by a `RecordAutoRestatements` unit at
+the root of the graph.
 
-Prototype limitation: signal checks still run here (through `Scheduler.batch_intervals`).
+Prototype limitation: signal checks still run here (through `Scheduler.batch_intervals`),
+so compiling also takes the `SignalChecks` they need until they become units.
 """
 
 from __future__ import annotations
 
 import typing as t
+from dataclasses import dataclass
 
 from sqlmesh.core import constants as c
-from sqlmesh.core.runner.runtime import Runtime
+from sqlmesh.core.console import Console
 from sqlmesh.core.plan import stages
 from sqlmesh.core.plan.definition import EvaluatablePlan
 from sqlmesh.core.plan.stages import PlanStagesBuilder
@@ -52,10 +55,12 @@ from sqlmesh.core.snapshot import (
     DeployabilityIndex,
     Snapshot,
     SnapshotId,
+    SnapshotEvaluator,
     SnapshotIntervals,
     apply_auto_restatements,
     snapshots_to_dag,
 )
+from sqlmesh.core.state_sync import StateReader, StateSync
 from sqlmesh.utils import random_id, to_snake_case
 from sqlmesh.utils.dag import DAG
 from sqlmesh.utils.date import TimeLike, now_timestamp, to_timestamp, validate_date_range
@@ -74,15 +79,44 @@ class RunRequest(PydanticModel):
     run_environment_statements: bool = True
 
 
-def compile_run(request: RunRequest, runtime: Runtime, run_id: t.Optional[str] = None) -> WorkGraph:
+@dataclass(frozen=True)
+class SignalChecks:
+    """What compiling needs to check signals, which run queries in the warehouse.
+
+    Prototype: goes away once signal checks are units of their own.
+    """
+
+    snapshot_evaluator: SnapshotEvaluator
+    default_catalog: t.Optional[str]
+    console: Console
+
+    def scheduler(self, snapshots: t.Iterable[Snapshot], state: StateReader) -> Scheduler:
+        # Compiling only calls the scheduler's methods that compute intervals and batches,
+        # which read nothing from state, so a reader stands in for the state sync.
+        return Scheduler(
+            snapshots,
+            self.snapshot_evaluator,
+            t.cast(StateSync, state),
+            default_catalog=self.default_catalog,
+            console=self.console,
+        )
+
+
+def compile_run(
+    request: RunRequest,
+    state: StateReader,
+    *,
+    signals: SignalChecks,
+    run_id: t.Optional[str] = None,
+) -> WorkGraph:
     validate_date_range(request.start, request.end)
-    env = runtime.state_sync.get_environment(request.environment)
+    env = state.get_environment(request.environment)
     if not env:
         raise SQLMeshError(f"Environment '{request.environment}' was not found.")
 
     execution_time = to_timestamp(request.execution_time or now_timestamp())
     is_prod = env.naming_info.name == c.PROD
-    scheduler = runtime.scheduler(runtime.state_sync.get_snapshots(env.snapshots).values())
+    scheduler = signals.scheduler(state.get_snapshots(env.snapshots).values(), state)
     snapshots = scheduler.snapshots
 
     deployability_index = (
@@ -90,7 +124,7 @@ def compile_run(request: RunRequest, runtime: Runtime, run_id: t.Optional[str] =
         if is_prod
         else DeployabilityIndex.create(snapshots.values(), start=request.start)
     )
-    runtime.state_sync.refresh_snapshot_intervals(snapshots.values())
+    state.refresh_snapshot_intervals(snapshots.values())
 
     graph = WorkGraph(
         origin=Origin(id=run_id or random_id(), environment=env.name, expected_plan_id=env.plan_id),
@@ -239,13 +273,20 @@ def _add_scheduling_nodes(
         graph.upstream[unit_id] = sorted(parents | set(root_ids))
 
 
-def compile_plan(plan: EvaluatablePlan, runtime: Runtime) -> WorkGraph:
+def compile_plan(
+    plan: EvaluatablePlan,
+    state: StateReader,
+    *,
+    default_catalog: t.Optional[str],
+    signals: SignalChecks,
+) -> WorkGraph:
     """Turns a plan into a work graph with one phase per plan stage.
 
     Backfill stages become the same CreateTable / EvaluateSnapshot units a run uses. Every
-    other stage becomes one unit that reads the plan through `runtime.get_plan`.
+    other stage becomes one unit that reads the plan from state through `get_plan`, so the
+    plan must be stored with `put_plan` before its units execute.
     """
-    builder = PlanStagesBuilder(runtime.state_sync, runtime.default_catalog)
+    builder = PlanStagesBuilder(state, default_catalog)
     plan_stages = builder.build(plan)
     snapshot_ids = [s.snapshot_id for s in plan.environment.snapshots]
     by_name = {s.name: s for s in plan.environment.snapshots}
@@ -291,7 +332,7 @@ def compile_plan(plan: EvaluatablePlan, runtime: Runtime) -> WorkGraph:
             graph.units[unit.id] = unit
             graph.upstream[unit.id] = list(previous)
         elif isinstance(stage, stages.BackfillStage) and stage.snapshot_to_intervals:
-            scheduler = runtime.scheduler(stage.all_snapshots.values())
+            scheduler = signals.scheduler(stage.all_snapshots.values(), state)
             candidates = [scheduler.snapshots[s] for s in stage.selected_snapshot_ids] or list(
                 stage.snapshot_to_intervals
             )

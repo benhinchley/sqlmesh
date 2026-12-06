@@ -61,7 +61,7 @@ def test_local_runner_matches_built_in_run(init_and_plan_context: t.Callable, mo
 
     context = _fixed_date_context(init_and_plan_context)
     runtime = Runtime.from_context(context)
-    graph = compile_run(RunRequest(environment="prod", **RUN), runtime)
+    graph = _compile_run(runtime)
 
     # The graph survives a round trip through JSON, as it would to another process.
     graph = WorkGraph.parse_raw(graph.json())
@@ -81,7 +81,7 @@ def test_local_runner_matches_built_in_run(init_and_plan_context: t.Callable, mo
 def test_units_are_preempted_when_a_plan_lands(init_and_plan_context: t.Callable):
     context = _fixed_date_context(init_and_plan_context)
     runtime = Runtime.from_context(context)
-    graph = compile_run(RunRequest(environment="prod", **RUN), runtime)
+    graph = _compile_run(runtime)
     stale = graph.copy(
         update={"origin": graph.origin.copy(update={"expected_plan_id": "another-plan"})}
     )
@@ -156,10 +156,18 @@ def test_plan_graph_applies_after_a_round_trip(init_and_plan_context: t.Callable
     assert any(intervals for intervals, _ in expected.values())
 
     context, plan = init_and_plan_context("examples/sushi")
-    runtime = Runtime.from_context(context)
     evaluatable = plan.to_evaluatable()
-    runtime.put_plan(evaluatable)
-    graph = WorkGraph.parse_raw(compile_plan(evaluatable, runtime).json())
+    Runtime.from_context(context).put_plan(evaluatable)
+    graph = WorkGraph.parse_raw(
+        compile_plan(
+            evaluatable,
+            context.state_sync,
+            default_catalog=context.default_catalog,
+            signals=Runtime.from_context(context).signal_checks(),
+        ).json()
+    )
+    # Units read the plan from state, not from the runtime that stored it.
+    runtime = Runtime.from_context(context)
     assert [p.name for p in graph.phases][-2:] == [
         "VirtualLayerUpdateStage",
         "FinalizeEnvironmentStage",
@@ -177,6 +185,14 @@ def test_plan_graph_applies_after_a_round_trip(init_and_plan_context: t.Callable
     assert _outcome(context) == expected
     env = context.state_sync.get_environment("prod")
     assert env and env.finalized_ts
+
+
+def _compile_run(runtime: Runtime) -> WorkGraph:
+    return compile_run(
+        RunRequest(environment="prod", **RUN),
+        runtime.state_sync,
+        signals=runtime.signal_checks(),
+    )
 
 
 def _orders_unit(graph: WorkGraph) -> EvaluateSnapshot:
@@ -207,7 +223,7 @@ def test_interval_held_by_another_run_is_not_evaluated(init_and_plan_context: t.
 
     context = _fixed_date_context(init_and_plan_context)
     runtime = Runtime.from_context(context)
-    graph = compile_run(RunRequest(environment="prod", **RUN), runtime)
+    graph = _compile_run(runtime)
     unit = _orders_unit(graph)
     orders = runtime.snapshots(graph.snapshot_ids)[unit.snapshot]
     interval = unit.batches[0].interval
@@ -231,7 +247,7 @@ def test_marker_written_during_evaluation_survives(init_and_plan_context: t.Call
 
     context = _fixed_date_context(init_and_plan_context)
     runtime = Runtime.from_context(context)
-    graph = compile_run(RunRequest(environment="prod", **RUN), runtime)
+    graph = _compile_run(runtime)
     unit = _orders_unit(graph)
     snapshots = runtime.snapshots(graph.snapshot_ids)
     interval = unit.batches[0].interval
@@ -261,7 +277,7 @@ def test_mark_dirty_refills_downstream_on_the_next_run(init_and_plan_context: t.
     runtime = Runtime.from_context(context)
     runner = LocalRunner(runtime)
     assert runner.run(RunRequest(environment="prod", **RUN)) == CompletionStatus.SUCCESS
-    graph = compile_run(RunRequest(environment="prod", **RUN), runtime)
+    graph = _compile_run(runtime)
     assert not graph.has_work
 
     snapshots = runtime.snapshots(graph.snapshot_ids)
@@ -270,12 +286,12 @@ def test_mark_dirty_refills_downstream_on_the_next_run(init_and_plan_context: t.
     marked = mark_dirty(runtime, snapshots, {orders_id: day})
     assert orders_id in marked and len(marked) > 1
 
-    graph = compile_run(RunRequest(environment="prod", **RUN), runtime)
+    graph = _compile_run(runtime)
     evaluated = {u.snapshot for u in graph.units.values() if isinstance(u, EvaluateSnapshot)}
     assert orders_id in evaluated
     assert evaluated <= set(marked)
     assert runner.execute_graph(graph) == CompletionStatus.SUCCESS
-    assert not compile_run(RunRequest(environment="prod", **RUN), runtime).has_work
+    assert not _compile_run(runtime).has_work
 
 
 def test_claim_is_dropped_when_another_holder_fills_the_interval(
@@ -289,14 +305,12 @@ def test_claim_is_dropped_when_another_holder_fills_the_interval(
     assert (
         LocalRunner(runtime).run(RunRequest(environment="prod", **RUN)) == CompletionStatus.SUCCESS
     )
-    snapshots = runtime.snapshots(
-        compile_run(RunRequest(environment="prod", **RUN), runtime).snapshot_ids
-    )
+    snapshots = runtime.snapshots(_compile_run(runtime).snapshot_ids)
     orders_id = next(s for s in snapshots if s.name.endswith('"orders"'))
     day = (to_timestamp("2022-01-02"), to_timestamp("2022-01-03"))
     mark_dirty(runtime, {orders_id: snapshots[orders_id]}, {orders_id: day})
 
-    graph = compile_run(RunRequest(environment="prod", **RUN), runtime)
+    graph = _compile_run(runtime)
     unit = _orders_unit(graph)
     interval = unit.batches[0].interval
     key = lease_key(snapshots[orders_id])
@@ -324,9 +338,7 @@ def test_failed_restatement_plan_is_finished_by_the_next_run(
     runtime = Runtime.from_context(context)
     runner = LocalRunner(runtime)
     assert runner.run(RunRequest(environment="prod", **RUN)) == CompletionStatus.SUCCESS
-    snapshots = runtime.snapshots(
-        compile_run(RunRequest(environment="prod", **RUN), runtime).snapshot_ids
-    )
+    snapshots = runtime.snapshots(_compile_run(runtime).snapshot_ids)
     orders = next(s for s in snapshots.values() if s.name.endswith('"orders"'))
 
     # The restatement plan's backfill fails on its first evaluation.
@@ -346,11 +358,11 @@ def test_failed_restatement_plan_is_finished_by_the_next_run(
 
     # The restated intervals are still recorded, but marked dirty, so a plain run re-fills
     # them instead of the restatement being lost.
-    graph = compile_run(RunRequest(environment="prod", **RUN), runtime)
+    graph = _compile_run(runtime)
     evaluated = {u.snapshot for u in graph.units.values() if isinstance(u, EvaluateSnapshot)}
     assert orders.snapshot_id in evaluated
     assert runner.execute_graph(graph) == CompletionStatus.SUCCESS
-    assert not compile_run(RunRequest(environment="prod", **RUN), runtime).has_work
+    assert not _compile_run(runtime).has_work
 
 
 def test_units_do_not_recycle_other_workers_connections(init_and_plan_context: t.Callable, mocker):
@@ -362,7 +374,7 @@ def test_units_do_not_recycle_other_workers_connections(init_and_plan_context: t
 
     context = _fixed_date_context(init_and_plan_context)
     runtime = Runtime.from_context(context)
-    graph = compile_run(RunRequest(environment="prod", **RUN), runtime)
+    graph = _compile_run(runtime)
     unit = next(u for u in graph.units.values() if isinstance(u, CreateTable))
     evaluator = runtime.snapshot_evaluator
     recycle = mocker.spy(evaluator, "recycle")

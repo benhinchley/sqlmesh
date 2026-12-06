@@ -19,6 +19,7 @@ from sqlmesh.core.console import Console, get_console
 from sqlmesh.core.environment import Environment
 from sqlmesh.core.notification_target import NotificationTargetManager
 from sqlmesh.core.plan.definition import EvaluatablePlan
+from sqlmesh.core.runner.compile import SignalChecks
 from sqlmesh.core.runner.leases import InMemoryLeaseStore, LeaseStore, StateLeaseStore
 from sqlmesh.core.scheduler import Scheduler
 from sqlmesh.core.snapshot import Snapshot, SnapshotEvaluator, SnapshotId
@@ -138,6 +139,9 @@ class Runtime:
             notification_target_manager=self.notification_target_manager,
         )
 
+    def signal_checks(self) -> SignalChecks:
+        return SignalChecks(self.snapshot_evaluator, self.default_catalog, self.console)
+
     def snapshots(self, snapshot_ids: t.Collection[SnapshotId]) -> t.Dict[SnapshotId, Snapshot]:
         """Loads snapshot definitions from state once per set of IDs.
 
@@ -166,13 +170,21 @@ class Runtime:
         return copies
 
     def put_plan(self, plan: EvaluatablePlan) -> None:
-        """Prototype stand-in for storing plans in state: keeps them for this runtime only."""
-        self._plans[plan.plan_id] = plan
+        """Stores the plan in state, so any runtime on the same state can execute its units."""
+        with self._state_lock:
+            self.state_sync.put_plan(plan)
+            self._plans[plan.plan_id] = plan
 
     def get_plan(self, plan_id: str) -> EvaluatablePlan:
-        if plan_id not in self._plans:
-            raise SQLMeshError(f"Plan '{plan_id}' was not found.")
-        return self._plans[plan_id]
+        """Reads a plan from state, once per plan ID for this runtime, since every unit of
+        a plan reads it."""
+        with self._state_lock:
+            if plan_id not in self._plans:
+                plan = self.state_sync.get_plan(plan_id)
+                if plan is None:
+                    raise SQLMeshError(f"Plan '{plan_id}' was not found.")
+                self._plans[plan_id] = plan
+            return self._plans[plan_id]
 
     def __post_init__(self) -> None:
         # Not every state connection allows reads from several threads at once.

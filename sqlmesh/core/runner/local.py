@@ -46,7 +46,7 @@ class LocalRunner(Runner):
         request: RunRequest,
         circuit_breaker: t.Optional[t.Callable[[], bool]] = None,
     ) -> CompletionStatus:
-        graph = compile_run(request, self.runtime)
+        graph = compile_run(request, self.runtime.state_sync, signals=self.runtime.signal_checks())
         return self.execute_graph(graph, circuit_breaker=circuit_breaker)
 
     def apply(
@@ -62,7 +62,12 @@ class LocalRunner(Runner):
             The error of any other unit that fails, such as `ConflictingPlanError`.
         """
         self.runtime.put_plan(plan)
-        graph = compile_plan(plan, self.runtime)
+        graph = compile_plan(
+            plan,
+            self.runtime.state_sync,
+            default_catalog=self.runtime.default_catalog,
+            signals=self.runtime.signal_checks(),
+        )
         for phase in graph.phases:
             logger.info("Evaluating plan stage %s", phase.name)
             with action("stage", phase.name, native_plan_id=plan.plan_id):

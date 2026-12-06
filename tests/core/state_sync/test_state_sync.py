@@ -4534,3 +4534,60 @@ def test_pending_restatement_applies_over_fills_from_a_later_clock(
     assert snapshot.pending_restatement_intervals == [
         (to_timestamp("2023-01-01"), to_timestamp("2023-01-02"))
     ]
+
+
+def test_put_and_get_plan(state_sync: EngineAdapterStateSync, snapshots: t.List[Snapshot]) -> None:
+    from sqlmesh.core.plan.definition import EvaluatablePlan
+
+    for snapshot in snapshots:
+        snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+    plan = EvaluatablePlan(
+        start="2023-01-01",
+        end="2023-01-02",
+        new_snapshots=snapshots,
+        environment=Environment(
+            name="dev",
+            snapshots=[s.table_info for s in snapshots],
+            start_at="2023-01-01",
+            end_at="2023-01-02",
+            plan_id="plan_a",
+            previous_plan_id=None,
+        ),
+        no_gaps=False,
+        skip_backfill=False,
+        empty_backfill=False,
+        restatements={},
+        restate_all_snapshots=False,
+        is_dev=True,
+        allow_destructive_models=set(),
+        allow_additive_models=set(),
+        forward_only=False,
+        end_bounded=False,
+        ensure_finalized_snapshots=False,
+        ignore_cron=False,
+        directly_modified_snapshots=[s.snapshot_id for s in snapshots],
+        indirectly_modified_snapshots={},
+        metadata_updated_snapshots=[],
+        removed_snapshots=[],
+        requires_backfill=True,
+        models_to_backfill=None,
+        execution_time="2023-01-02",
+        disabled_restatement_models=set(),
+        environment_statements=None,
+        user_provided_flags=None,
+    )
+    assert state_sync.get_plan("plan_a") is None
+
+    state_sync.put_plan(plan)
+    stored = state_sync.get_plan("plan_a")
+    assert stored and stored.json() == plan.json()
+    # Hashes recomputed from the stored models match, so the plan's fingerprints hold.
+    assert [(s.node.data_hash, s.node.metadata_hash) for s in stored.new_snapshots] == [
+        (s.fingerprint.data_hash, s.fingerprint.metadata_hash) for s in snapshots
+    ]
+
+    # Storing a plan with the same ID again replaces it.
+    state_sync.put_plan(plan.copy(update={"skip_backfill": True}))
+    stored = state_sync.get_plan("plan_a")
+    assert stored and stored.skip_backfill
+    assert state_sync.get_plan("plan_b") is None
