@@ -1153,7 +1153,7 @@ class BigQueryEngineAdapter(ClusteredByMixin, RowDiffMixin, GrantsFromInfoSchema
                 num_rows = query_job.num_dml_affected_rows
 
             self._query_execution_tracker.record_execution(
-                sql, num_rows, query_job.total_bytes_processed
+                sql, num_rows, query_job.total_bytes_processed, query_id=query_job.job_id
             )
 
     def _get_data_objects(

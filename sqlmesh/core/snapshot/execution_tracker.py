@@ -12,6 +12,8 @@ class QueryExecutionStats:
     snapshot_id_batch: SnapshotIdBatch
     total_rows_processed: t.Optional[int] = None
     total_bytes_processed: t.Optional[int] = None
+    query_ids: t.List[str] = field(default_factory=list)
+    """IDs the warehouse gave the queries, such as BigQuery job IDs or Snowflake query IDs."""
 
 
 @dataclass
@@ -33,8 +35,14 @@ class QueryExecutionContext:
         self.stats = QueryExecutionStats(snapshot_id_batch=self.snapshot_id_batch)
 
     def add_execution(
-        self, sql: str, row_count: t.Optional[int], bytes_processed: t.Optional[int]
+        self,
+        sql: str,
+        row_count: t.Optional[int],
+        bytes_processed: t.Optional[int],
+        query_id: t.Optional[str] = None,
     ) -> None:
+        if query_id:
+            self.stats.query_ids.append(query_id)
         if row_count is not None and row_count >= 0:
             if self.stats.total_rows_processed is None:
                 self.stats.total_rows_processed = row_count
@@ -83,11 +91,15 @@ class QueryExecutionTracker:
             self._thread_local.context = None
 
     def record_execution(
-        self, sql: str, row_count: t.Optional[int], bytes_processed: t.Optional[int]
+        self,
+        sql: str,
+        row_count: t.Optional[int],
+        bytes_processed: t.Optional[int],
+        query_id: t.Optional[str] = None,
     ) -> None:
         context = getattr(self._thread_local, "context", None)
         if context is not None:
-            context.add_execution(sql, row_count, bytes_processed)
+            context.add_execution(sql, row_count, bytes_processed, query_id)
 
     def get_execution_stats(
         self, snapshot_id_batch: SnapshotIdBatch

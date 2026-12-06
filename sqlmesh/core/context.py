@@ -51,6 +51,10 @@ from sqlglot import Dialect, exp
 from sqlglot.lineage import GraphHTML
 
 from sqlmesh.core import analytics
+from sqlmesh.core.events import Observer
+from sqlmesh.core.execution_observation import console_observer_scope
+from sqlmesh.core.service.service import JanitorRequest
+from sqlmesh.core.service.transport import ServerClient
 from sqlmesh.core import constants as c
 from sqlmesh.core.analytics import python_api_analytics
 from sqlmesh.core.audit import Audit, StandaloneAudit
@@ -82,6 +86,7 @@ from sqlmesh.core.notification_target import (
     NotificationTargetManager,
 )
 from sqlmesh.core.plan import Plan, PlanBuilder, SnapshotIntervals, PlanExplainer
+from sqlmesh.core.plan.definition import EvaluatablePlan
 from sqlmesh.core.planner import Planner
 from sqlmesh.core.project_loader import ProjectLoader
 from sqlmesh.core.reference import ReferenceGraph
@@ -89,6 +94,7 @@ from sqlmesh.core.scheduler import Scheduler, CompletionStatus
 from sqlmesh.core.schema_loader import create_external_models_file
 from sqlmesh.core.selector import Selector, NativeSelector
 from sqlmesh.core.snapshot import (
+    SnapshotId,
     DeployabilityIndex,
     Snapshot,
     SnapshotEvaluator,
@@ -2220,24 +2226,29 @@ class GenericContext(BaseContext, t.Generic[C]):
         from sqlmesh.core.config.scheduler import RunnerConfig
         from sqlmesh.core.runner import LocalRunner, RunRequest, Runtime
 
-        runtime = Runtime.from_context(self)
-        runtime.snapshot_evaluator = scheduler.snapshot_evaluator
-        runner = (
-            self._scheduler.create_runner(runtime)
-            if isinstance(self._scheduler, RunnerConfig)
-            else LocalRunner(runtime, max_workers=self.concurrent_tasks)
+        request = RunRequest(
+            environment=environment,
+            start=start,
+            end=end,
+            execution_time=execution_time,
+            ignore_cron=ignore_cron,
+            selected_snapshots=select_models,
         )
-        completion_status = runner.run(
-            RunRequest(
-                environment=environment,
-                start=start,
-                end=end,
-                execution_time=execution_time,
-                ignore_cron=ignore_cron,
-                selected_snapshots=select_models,
-            ),
-            circuit_breaker=circuit_breaker,
-        )
+        if isinstance(self._scheduler, RunnerConfig):
+            info = self._server.run(
+                request,
+                self._event_observer(),
+                circuit_breaker=circuit_breaker,
+                correlation_id=scheduler.snapshot_evaluator.adapter.correlation_id,
+            )
+            assert info.result
+            completion_status = CompletionStatus[info.result["completion_status"]]
+        else:
+            runtime = Runtime.from_context(self)
+            runtime.snapshot_evaluator = scheduler.snapshot_evaluator
+            completion_status = LocalRunner(runtime, max_workers=self.concurrent_tasks).run(
+                request, circuit_breaker=circuit_breaker
+            )
 
         if completion_status.is_nothing_to_do:
             next_run_ready_msg = ""
@@ -2256,9 +2267,73 @@ class GenericContext(BaseContext, t.Generic[C]):
         return completion_status
 
     def _apply(self, plan: Plan, circuit_breaker: t.Optional[t.Callable[[], bool]]) -> None:
-        self._scheduler.create_plan_evaluator(self).evaluate(
-            plan.to_evaluatable(), circuit_breaker=circuit_breaker
+        from sqlmesh.core.config.scheduler import RunnerConfig
+
+        if not isinstance(self._scheduler, RunnerConfig):
+            # A scheduler config from before runners brings its own plan evaluator.
+            self._scheduler.create_plan_evaluator(self).evaluate(
+                plan.to_evaluatable(), circuit_breaker=circuit_breaker
+            )
+            return
+
+        evaluatable = plan.to_evaluatable()
+        self.console.start_plan_evaluation(evaluatable)
+        analytics.collector.on_plan_apply_start(
+            plan=evaluatable,
+            engine_type=self.snapshot_evaluator.adapter.dialect,
+            state_sync_type=self.state_sync.state_type(),
+            scheduler_type=c.BUILTIN,
         )
+        try:
+            with console_observer_scope(self.console):
+                self._server.apply(evaluatable, self._event_observer(evaluatable), circuit_breaker)
+        except Exception as e:
+            analytics.collector.on_plan_apply_end(plan_id=evaluatable.plan_id, error=e)
+            raise
+        else:
+            analytics.collector.on_plan_apply_end(plan_id=evaluatable.plan_id)
+        finally:
+            self.snapshot_evaluator.recycle()
+            self.console.stop_plan_evaluation()
+
+    @cached_property
+    def _server(self) -> ServerClient:
+        """Where plans, runs and janitor passes go: a server in this process (local mode)."""
+        from sqlmesh.core.runner import Runtime
+        from sqlmesh.core.service.service import Service
+        from sqlmesh.core.service.transport import InProcessTransport
+
+        def janitor(runtime: Runtime, request: JanitorRequest) -> None:
+            self._janitor(request.ignore_ttl, request.force_delete, request.environment)
+
+        from sqlmesh.core.config.scheduler import RunnerConfig
+
+        scheduler = self._scheduler
+        assert isinstance(scheduler, RunnerConfig)
+        return InProcessTransport(
+            Service(Runtime.from_context(self), scheduler.create_runner, janitor=janitor)
+        )
+
+    def _event_observer(self, plan: t.Optional[EvaluatablePlan] = None) -> Observer:
+        """Renders a job's events on this context's console.
+
+        Snapshots come from the plan, whose new snapshots may not be in state yet, then
+        from state.
+        """
+        from sqlmesh.core.console import ConsoleObserver
+
+        snapshots: t.Dict[SnapshotId, Snapshot] = (
+            {s.snapshot_id: s for s in plan.new_snapshots} if plan else {}
+        )
+
+        def resolve(snapshot_id: SnapshotId) -> Snapshot:
+            if snapshot_id not in snapshots:
+                snapshots[snapshot_id] = self.state_reader.get_snapshots([snapshot_id])[
+                    snapshot_id
+                ]
+            return snapshots[snapshot_id]
+
+        return ConsoleObserver(self.console, resolve)
 
     @python_api_analytics
     def table_name(
@@ -2605,6 +2680,21 @@ class GenericContext(BaseContext, t.Generic[C]):
         return True
 
     def _run_janitor(
+        self,
+        ignore_ttl: bool = False,
+        force_delete: bool = False,
+        environment: t.Optional[str] = None,
+    ) -> None:
+        from sqlmesh.core.config.scheduler import RunnerConfig
+
+        if isinstance(self._scheduler, RunnerConfig):
+            self._server.janitor(
+                JanitorRequest(ignore_ttl, force_delete, environment), self._event_observer()
+            )
+        else:
+            self._janitor(ignore_ttl, force_delete, environment)
+
+    def _janitor(
         self,
         ignore_ttl: bool = False,
         force_delete: bool = False,

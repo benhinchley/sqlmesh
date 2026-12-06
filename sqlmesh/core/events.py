@@ -50,6 +50,8 @@ class BatchStarted(Event, frozen=True):
 class ExecutionStats(PydanticModel, frozen=True):
     rows_processed: t.Optional[int] = None
     bytes_processed: t.Optional[int] = None
+    query_ids: t.List[str] = []
+    """IDs the warehouse gave the batch's queries, such as BigQuery job IDs."""
 
 
 class BatchFinished(Event, frozen=True):
@@ -146,6 +148,23 @@ class ModelsUpdatedDuringRestatement(Event, frozen=True):
     default_catalog: t.Optional[str] = None
 
 
+class UnitStarted(Event, frozen=True):
+    kind: t.Literal["unit_started"] = "unit_started"
+    unit_kind: str
+    snapshot: t.Optional[SnapshotId] = None
+
+
+class UnitFinished(Event, frozen=True):
+    """A unit finished. `status` is a `UnitResult` status."""
+
+    kind: t.Literal["unit_finished"] = "unit_finished"
+    unit_kind: str
+    snapshot: t.Optional[SnapshotId] = None
+    status: str
+    error: t.Optional[str] = None
+    duration_ms: int
+
+
 class Log(Event, frozen=True):
     kind: t.Literal["log"] = "log"
     level: t.Literal["success", "warning", "error"]
@@ -167,6 +186,8 @@ AnyEvent = t.Annotated[
         ModelsSkipped,
         ModelsFailed,
         ModelsUpdatedDuringRestatement,
+        UnitStarted,
+        UnitFinished,
         Log,
     ],
     Field(discriminator="kind"),

@@ -65,13 +65,26 @@ def execute(unit: WorkUnit, graph: WorkGraph, runtime: Runtime) -> UnitResult:
         if not env or env.plan_id != graph.origin.expected_plan_id or not env.finalized_ts:
             return UnitResult(status="preempted")
 
+    snapshot = getattr(unit, "snapshot", None)
+    runtime.emit(events.UnitStarted(unit_id=unit.id, unit_kind=unit.kind, snapshot=snapshot))
+    started_ts = now_timestamp()
     try:
-        return _execute(unit, graph, runtime)
+        result = _execute(unit, graph, runtime)
     except Exception as ex:
         logger.info("Unit %s failed", unit.id, exc_info=ex)
         result = UnitResult(status="failed", error=str(ex))
         result._exception = ex
-        return result
+    runtime.emit(
+        events.UnitFinished(
+            unit_id=unit.id,
+            unit_kind=unit.kind,
+            snapshot=snapshot,
+            status=result.status,
+            error=result.error,
+            duration_ms=now_timestamp() - started_ts,
+        )
+    )
+    return result
 
 
 def graph_snapshots(graph: WorkGraph, runtime: Runtime) -> t.Dict[SnapshotId, Snapshot]:
@@ -526,6 +539,7 @@ def _run_batch(
                 stats=events.ExecutionStats(
                     rows_processed=stats.total_rows_processed,
                     bytes_processed=stats.total_bytes_processed,
+                    query_ids=stats.query_ids,
                 )
                 if stats
                 else None,

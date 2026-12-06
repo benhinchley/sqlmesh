@@ -2697,7 +2697,18 @@ class EngineAdapter:
         self, sql: str, rowcount: t.Optional[int] = None, bytes_processed: t.Optional[int] = None
     ) -> None:
         if self._query_execution_tracker:
-            self._query_execution_tracker.record_execution(sql, rowcount, bytes_processed)
+            self._query_execution_tracker.record_execution(
+                sql, rowcount, bytes_processed, query_id=self._last_query_id()
+            )
+
+    def _last_query_id(self) -> t.Optional[str]:
+        """The ID the warehouse gave the query this cursor last executed, if it has one."""
+        # Snowflake reports `sfqid`; Trino and Databricks report `query_id`.
+        for attribute in ("sfqid", "query_id"):
+            value = getattr(self.cursor, attribute, None)
+            if isinstance(value, str) and value:
+                return value
+        return None
 
     def _execute(self, sql: str, track_rows_processed: bool = False, **kwargs: t.Any) -> None:
         self.cursor.execute(sql, **kwargs)
