@@ -43,20 +43,17 @@ import traceback
 import typing as t
 from functools import cached_property
 from io import StringIO
-from itertools import chain
 from pathlib import Path
 from shutil import rmtree
 from types import MappingProxyType
-from datetime import datetime
 
 from sqlglot import Dialect, exp
-from sqlglot.helper import first
 from sqlglot.lineage import GraphHTML
 
 from sqlmesh.core import analytics
 from sqlmesh.core import constants as c
 from sqlmesh.core.analytics import python_api_analytics
-from sqlmesh.core.audit import Audit, ModelAudit, StandaloneAudit
+from sqlmesh.core.audit import Audit, StandaloneAudit
 from sqlmesh.core.config import (
     CategorizerConfig,
     Config,
@@ -65,22 +62,17 @@ from sqlmesh.core.config import (
 from sqlmesh.core.config.connection import ConnectionConfig
 from sqlmesh.core.config.loader import C
 from sqlmesh.core.config.root import RegexKeyDict
-from sqlmesh.core.console import get_console
+from sqlmesh.core.console import Console, get_console
 from sqlmesh.core.context_diff import ContextDiff
 from sqlmesh.core.dialect import (
-    format_model_expressions,
-    is_meta_expression,
     normalize_model_name,
-    pandas_to_sql,
-    parse,
     parse_one,
 )
 from sqlmesh.core.engine_adapter import EngineAdapter
-from sqlmesh.core.environment import Environment, EnvironmentNamingInfo, EnvironmentStatements
+from sqlmesh.core.environment import Environment, EnvironmentNamingInfo
 from sqlmesh.core.loader import Loader
-from sqlmesh.core.linter.definition import AnnotatedRuleViolation, Linter
-from sqlmesh.core.linter.rules import BUILTIN_RULES
-from sqlmesh.core.macros import ExecutableOrMacro, macro
+from sqlmesh.core.linter.definition import AnnotatedRuleViolation
+from sqlmesh.core.macros import macro
 from sqlmesh.core.metric import Metric, rewrite
 from sqlmesh.core.model import Model, update_model_schemas
 from sqlmesh.core.config.model import ModelDefaultsConfig
@@ -90,7 +82,8 @@ from sqlmesh.core.notification_target import (
     NotificationTargetManager,
 )
 from sqlmesh.core.plan import Plan, PlanBuilder, SnapshotIntervals, PlanExplainer
-from sqlmesh.core.plan.definition import UserProvidedFlags
+from sqlmesh.core.planner import Planner
+from sqlmesh.core.project_loader import ProjectLoader
 from sqlmesh.core.reference import ReferenceGraph
 from sqlmesh.core.scheduler import Scheduler, CompletionStatus
 from sqlmesh.core.schema_loader import create_external_models_file
@@ -99,7 +92,6 @@ from sqlmesh.core.snapshot import (
     DeployabilityIndex,
     Snapshot,
     SnapshotEvaluator,
-    SnapshotFingerprint,
     missing_intervals,
     to_table_mapping,
 )
@@ -115,7 +107,6 @@ from sqlmesh.core.table_diff import TableDiff
 from sqlmesh.core.test import (
     ModelTextTestResult,
     ModelTestMetadata,
-    generate_test,
     run_tests,
     filter_tests_by_model_names,
     filter_tests_by_patterns,
@@ -126,12 +117,8 @@ from sqlmesh.utils.concurrency import concurrent_apply_to_values
 from sqlmesh.utils.dag import DAG
 from sqlmesh.utils.date import (
     TimeLike,
-    to_timestamp,
     format_tz_datetime,
     now_timestamp,
-    now,
-    to_datetime,
-    make_exclusive,
 )
 from sqlmesh.utils.errors import (
     CircuitBreakerError,
@@ -139,10 +126,8 @@ from sqlmesh.utils.errors import (
     PlanError,
     SQLMeshError,
     UncategorizedPlanError,
-    LinterError,
 )
 from sqlmesh.utils.config import print_config
-from sqlmesh.utils.jinja import JinjaMacroRegistry
 from sqlmesh.utils.windows import IS_WINDOWS, fix_windows_path
 
 if t.TYPE_CHECKING:
@@ -156,7 +141,6 @@ if t.TYPE_CHECKING:
         PySparkSession,
         SnowparkSession,
     )
-    from sqlmesh.core.snapshot import Node
 
     from sqlmesh.core.snapshot.definition import Intervals
 
@@ -353,6 +337,14 @@ class ExecutionContext(BaseContext):
         )
 
 
+def _project_attribute(name: str) -> t.Any:
+    """A Context attribute that reads and writes the attribute of the same name on its project."""
+    return property(
+        lambda self: getattr(self._project, name),
+        lambda self, value: setattr(self._project, name, value),
+    )
+
+
 class GenericContext(BaseContext, t.Generic[C]):
     """Encapsulates a SQLMesh environment supplying convenient functions to perform various tasks.
 
@@ -379,6 +371,36 @@ class GenericContext(BaseContext, t.Generic[C]):
     PLAN_BUILDER_TYPE = PlanBuilder
     """The type of plan builder object to use (default: PlanBuilder)."""
 
+    # The loaded project lives on `self._project`. These keep the attributes that tests,
+    # loaders and integrations read or assign on the context working.
+    dag = _project_attribute("dag")
+    _projects = _project_attribute("_projects")
+    _loaders = _project_attribute("_loaders")
+    _models = _project_attribute("_models")
+    _audits = _project_attribute("_audits")
+    _standalone_audits = _project_attribute("_standalone_audits")
+    _macros = _project_attribute("_macros")
+    _metrics = _project_attribute("_metrics")
+    _jinja_macros = _project_attribute("_jinja_macros")
+    _requirements = _project_attribute("_requirements")
+    _excluded_requirements = _project_attribute("_excluded_requirements")
+    _environment_statements = _project_attribute("_environment_statements")
+    _model_test_metadata = _project_attribute("_model_test_metadata")
+    _model_test_metadata_path_index = _project_attribute("_model_test_metadata_path_index")
+    _model_test_metadata_fully_qualified_name_index = _project_attribute(
+        "_model_test_metadata_fully_qualified_name_index"
+    )
+    _models_with_tests = _project_attribute("_models_with_tests")
+    _linters = _project_attribute("_linters")
+    _loaded = _project_attribute("_loaded")
+    _materializations_loaded = _project_attribute("_materializations_loaded")
+    _load_state = _project_attribute("_load_state")
+    _uncached_model_names = _project_attribute("_uncached_model_names")
+    _all_dialects = _project_attribute("_all_dialects")
+    _selector_cls = _project_attribute("_selector_cls")
+
+    notification_target_manager: NotificationTargetManager
+
     def __init__(
         self,
         notification_targets: t.Optional[t.List[NotificationTarget]] = None,
@@ -399,35 +421,9 @@ class GenericContext(BaseContext, t.Generic[C]):
             if isinstance(config, dict)
             else load_configs(config, self.CONFIG_TYPE, paths, **(config_loader_kwargs or {}))
         )
-        self._projects = {config.project for config in self.configs.values()}
-        self.dag: DAG[str] = DAG()
-        self._models: UniqueKeyDict[str, Model] = UniqueKeyDict("models")
-        self._audits: UniqueKeyDict[str, ModelAudit] = UniqueKeyDict("audits")
-        self._standalone_audits: UniqueKeyDict[str, StandaloneAudit] = UniqueKeyDict(
-            "standaloneaudits"
-        )
-        self._model_test_metadata: t.List[ModelTestMetadata] = []
-        self._model_test_metadata_path_index: t.Dict[Path, t.List[ModelTestMetadata]] = {}
-        self._model_test_metadata_fully_qualified_name_index: t.Dict[str, ModelTestMetadata] = {}
-        self._models_with_tests: t.Set[str] = set()
-
-        self._macros: UniqueKeyDict[str, ExecutableOrMacro] = UniqueKeyDict("macros")
-        self._metrics: UniqueKeyDict[str, Metric] = UniqueKeyDict("metrics")
-        self._jinja_macros = JinjaMacroRegistry()
-        self._requirements: t.Dict[str, str] = {}
-        self._environment_statements: t.List[EnvironmentStatements] = []
-        self._excluded_requirements: t.Set[str] = set()
         self._engine_adapter: t.Optional[EngineAdapter] = None
-        self._linters: t.Dict[str, Linter] = {}
-        self._loaded: bool = False
-        self._materializations_loaded: bool = False
-        self._load_state: bool = load_state
-        self._uncached_model_names: t.Set[str] = set()
-        self._selector_cls = selector or NativeSelector
 
         self.path, self.config = t.cast(t.Tuple[Path, C], next(iter(self.configs.items())))
-
-        self._all_dialects: t.Set[str] = {self.config.dialect or ""}
 
         if self.config.disable_anonymized_analytics:
             analytics.disable_analytics()
@@ -456,10 +452,23 @@ class GenericContext(BaseContext, t.Generic[C]):
             dialect = Dialect.get_or_raise(self.config.dialect)
             type(dialect).NORMALIZATION_STRATEGY = dialect.normalization_strategy
 
-        self._loaders = [
-            (loader or config.loader)(self, path, **config.loader_kwargs)
-            for path, config in self.configs.items()
-        ]
+        self.console = get_console()
+        setattr(self.console, "dialect", self.config.dialect)
+
+        self._project = ProjectLoader(
+            t.cast(t.Dict[Path, Config], self.configs),
+            gateway=self.gateway,
+            selected_gateway=self.selected_gateway,
+            default_catalog_per_gateway=lambda: self.default_catalog_per_gateway,
+            default_catalog=lambda: self.default_catalog,
+            state_reader=lambda: self.state_reader,
+            load_state=load_state,
+            loader=loader,
+            selector=selector or NativeSelector,
+            console=self.console,
+            state_sync_fingerprint=lambda: self._scheduler.state_sync_fingerprint(self),
+            context=self,
+        )
 
         self._concurrent_tasks = concurrent_tasks
         self._state_connection_config = (
@@ -467,9 +476,6 @@ class GenericContext(BaseContext, t.Generic[C]):
         )
 
         self._snapshot_evaluator: t.Optional[SnapshotEvaluator] = None
-
-        self.console = get_console()
-        setattr(self.console, "dialect", self.config.dialect)
 
         self._provided_state_sync: t.Optional[StateSync] = state_sync
         self._state_sync: t.Optional[StateSync] = None
@@ -482,6 +488,16 @@ class GenericContext(BaseContext, t.Generic[C]):
 
         if load:
             self.load()
+
+    @property
+    def console(self) -> Console:
+        return self._console
+
+    @console.setter
+    def console(self, console: Console) -> None:
+        self._console = console
+        if "_project" in self.__dict__:
+            self._project.console = console
 
     @property
     def default_dialect(self) -> t.Optional[str]:
@@ -665,226 +681,13 @@ class GenericContext(BaseContext, t.Generic[C]):
             model_paths: Resolved model file paths to select models with, in addition to
                 ``model_fqns``.
         """
-        load_start_ts = time.perf_counter()
-
-        loaded_projects = [
-            loader.load(
-                model_fqns=model_fqns,
-                use_project_index=use_project_index,
-                model_paths=model_paths,
-            )
-            for loader in self._loaders
-        ]
-
-        self.dag = DAG()
-        self._standalone_audits.clear()
-        self._audits.clear()
-        self._macros.clear()
-        self._models.clear()
-        self._metrics.clear()
-        self._requirements.clear()
-        self._excluded_requirements.clear()
-        self._linters.clear()
-        self._environment_statements = []
-        self._model_test_metadata.clear()
-        self._model_test_metadata_path_index.clear()
-        self._model_test_metadata_fully_qualified_name_index.clear()
-        self._models_with_tests.clear()
-
-        for loader, project in zip(self._loaders, loaded_projects):
-            self._jinja_macros = self._jinja_macros.merge(project.jinja_macros)
-            self._macros.update(project.macros)
-            self._models.update(project.models)
-            self._metrics.update(project.metrics)
-            self._audits.update(project.audits)
-            self._standalone_audits.update(project.standalone_audits)
-            self._requirements.update(project.requirements)
-            self._excluded_requirements.update(project.excluded_requirements)
-            self._environment_statements.extend(project.environment_statements)
-
-            self._model_test_metadata.extend(project.model_test_metadata)
-            for metadata in project.model_test_metadata:
-                if metadata.path not in self._model_test_metadata_path_index:
-                    self._model_test_metadata_path_index[metadata.path] = []
-                self._model_test_metadata_path_index[metadata.path].append(metadata)
-                self._model_test_metadata_fully_qualified_name_index[
-                    metadata.fully_qualified_test_name
-                ] = metadata
-                self._models_with_tests.add(metadata.model_name)
-
-            config = loader.config
-            self._linters[config.project] = Linter.from_rules(
-                BUILTIN_RULES.union(project.user_rules), config.linter
-            )
-
-        indexed_model_fqns = {
-            fqn for project in loaded_projects for fqn in (project.indexed_model_fqns or set())
-        }
-        if (model_fqns or model_paths) and (
-            not (model_fqns or set()) <= self._models.keys()
-            or (model_paths is not None and not model_paths <= self._loaded_model_paths())
-            or any(
-                dependency in indexed_model_fqns and dependency not in self._models
-                for model in self._models.values()
-                for dependency in model.depends_on
-            )
-        ):
-            # A missing or stale index, a new model, or a dependency crossing project
-            # boundaries requires a full load to preserve existing behavior.
-            self.load(
-                update_schemas=False,
-                use_project_index=use_project_index,
-            )
-            if update_schemas:
-                self._update_model_schemas_and_validate(
-                    self._selected_model_fqns(model_fqns, model_paths)
-                )
-            return self
-
-        # Load environment statements from state for projects not in current load
-        if self._load_state and any(self._projects):
-            prod = self.state_reader.get_environment(c.PROD)
-            if prod:
-                existing_statements = self.state_reader.get_environment_statements(c.PROD)
-                for stmt in existing_statements:
-                    if stmt.project and stmt.project not in self._projects:
-                        self._environment_statements.append(stmt)
-
-        uncached = set()
-
-        if self._load_state and any(self._projects):
-            prod = self.state_reader.get_environment(c.PROD)
-
-            if prod:
-                # Environment snapshot infos already contain the names we need to distinguish
-                # local nodes from nodes owned by another project. Hydrating local snapshots
-                # here is wasteful: their payloads are not used, and a large remote state can
-                # spend most of Context.load() decoding those model object graphs.
-                #
-                # Only hydrate names which are absent locally. These can be deleted nodes from
-                # this project or nodes from another project which must be merged into the
-                # context. The project field on the hydrated node disambiguates the two cases.
-                remote_snapshot_infos = []
-                for snapshot_info in prod.snapshots:
-                    local_store = (
-                        self._standalone_audits if snapshot_info.is_audit else self._models
-                    )
-                    if snapshot_info.name in local_store:
-                        uncached.add(snapshot_info.name)
-                    else:
-                        remote_snapshot_infos.append(snapshot_info)
-
-                for snapshot in self.state_reader.get_snapshots(remote_snapshot_infos).values():
-                    if snapshot.node.project in self._projects:
-                        uncached.add(snapshot.name)
-                    else:
-                        local_store = self._standalone_audits if snapshot.is_audit else self._models
-                        if snapshot.name in local_store:
-                            uncached.add(snapshot.name)
-                        else:
-                            local_store[snapshot.name] = snapshot.node  # type: ignore
-
-        self._uncached_model_names = uncached
-
-        for model in self._models.values():
-            self.dag.add(model.fqn, model.depends_on)
-
-        if update_schemas:
-            self._update_model_schemas_and_validate(
-                self._selected_model_fqns(model_fqns, model_paths) or None
-            )
-
-        duplicates = set(self._models) & set(self._standalone_audits)
-        if duplicates:
-            raise ConfigError(
-                f"Models and Standalone audits cannot have the same name: {duplicates}"
-            )
-
-        self._all_dialects = {m.dialect for m in self._models.values() if m.dialect} | {
-            self.default_dialect or ""
-        }
-
-        analytics.collector.on_project_loaded(
-            project_type=self._project_type,
-            models_count=len(self._models),
-            audits_count=len(self._audits),
-            standalone_audits_count=len(self._standalone_audits),
-            macros_count=len(self._macros),
-            jinja_macros_count=len(self._jinja_macros.root_macros),
-            load_time_sec=time.perf_counter() - load_start_ts,
-            state_sync_fingerprint=self._scheduler.state_sync_fingerprint(self),
-            project_name=self.config.project,
+        self._project.load(
+            update_schemas=update_schemas,
+            model_fqns=model_fqns,
+            use_project_index=use_project_index,
+            model_paths=model_paths,
         )
-
-        self._loaded = True
-        self._materializations_loaded = True
         return self
-
-    def _loaded_model_paths(self) -> t.Set[Path]:
-        """The resolved file paths of every loaded model that was defined in a file."""
-        return {model._path.resolve() for model in self._models.values() if model._path is not None}
-
-    def _selected_model_fqns(
-        self,
-        model_fqns: t.Optional[t.Set[str]] = None,
-        model_paths: t.Optional[t.Set[Path]] = None,
-    ) -> t.Set[str]:
-        """The FQNs of the loaded models selected by name and/or by file path."""
-        selected = set(model_fqns or set())
-        if model_paths:
-            selected.update(
-                model.fqn
-                for model in self._models.values()
-                if model._path is not None and model._path.resolve() in model_paths
-            )
-        return selected
-
-    def _update_model_schemas_and_validate(self, model_fqns: t.Optional[t.Set[str]] = None) -> None:
-        """Updates the mapping schemas of the given models (all models by default) and validates their definitions.
-
-        Args:
-            model_fqns: If provided, only these models and their transitive upstream
-                dependencies are processed.
-        """
-        if model_fqns is not None:
-            model_fqns = {
-                fqn for target in model_fqns for fqn in (target, *self.dag.upstream(target))
-            }
-
-        uncached = set(self._uncached_model_names)
-
-        for fqn in self.dag:
-            if model_fqns is not None and fqn not in model_fqns:
-                continue
-
-            model = self._models.get(fqn)
-
-            if not model or fqn in uncached:
-                continue
-
-            # make a copy of remote models that depend on local models or in the downstream chain
-            # without this, a SELECT * FROM local will not propogate properly because the downstream
-            # model will get mutated (schema changes) but the object is the same as the remote cache
-            if any(dep in uncached for dep in model.depends_on):
-                uncached.add(fqn)
-                self._models.update({fqn: model.copy(update={"mapping_schema": {}})})
-                continue
-
-        models = self._models
-        if model_fqns is not None:
-            models = UniqueKeyDict(
-                "models", {fqn: model for fqn, model in self._models.items() if fqn in model_fqns}
-            )
-
-        update_model_schemas(
-            self.dag,
-            models=models,
-            cache_dir=self.cache_dir,
-        )
-
-        for model in models.values():
-            # The model definition can be validated correctly only after the schema is set.
-            model.validate_definition()
 
     @python_api_analytics
     def run(
@@ -1128,33 +931,9 @@ class GenericContext(BaseContext, t.Generic[C]):
         Returns:
             The expected model.
         """
-        if isinstance(model_or_snapshot, Snapshot):
-            return model_or_snapshot.model
-        if not isinstance(model_or_snapshot, str):
-            return model_or_snapshot
-
-        try:
-            # We should try all dialects referenced in the project for cases when models use mixed dialects.
-            for dialect in self._all_dialects:
-                normalized_name = normalize_model_name(
-                    model_or_snapshot,
-                    dialect=dialect,
-                    default_catalog=self.default_catalog,
-                )
-                if normalized_name in self._models:
-                    return self._models[normalized_name]
-        except:
-            pass
-
-        if raise_if_missing:
-            if model_or_snapshot.endswith((".sql", ".py")):
-                msg = "Resolving models by path is not supported, please pass in the model name instead."
-            else:
-                msg = f"Cannot find model with name '{model_or_snapshot}'"
-
-            raise SQLMeshError(msg)
-
-        return None
+        return self._project.get_model(
+            model_or_snapshot, raise_if_missing=t.cast("Literal[False]", raise_if_missing)
+        )
 
     @t.overload
     def get_snapshot(self, node_or_snapshot: NodeOrSnapshot) -> t.Optional[Snapshot]: ...
@@ -1193,39 +972,30 @@ class GenericContext(BaseContext, t.Generic[C]):
 
     def config_for_path(self, path: Path) -> t.Tuple[Config, Path]:
         """Returns the config and path of the said project for a given file path."""
-        for config_path, config in self.configs.items():
-            try:
-                path.relative_to(config_path)
-                return config, config_path
-            except ValueError:
-                pass
-        return self.config, self.path
+        return self._project.config_for_path(path)
 
     def config_for_node(self, node: Model | Audit) -> Config:
-        path = node._path
-        if path is None:
-            return self.config
-        return self.config_for_path(path)[0]  # type: ignore
+        return self._project.config_for_node(node)
 
     @property
     def models(self) -> MappingProxyType[str, Model]:
         """Returns all registered models in this context."""
-        return MappingProxyType(self._models)
+        return self._project.models
 
     @property
     def metrics(self) -> MappingProxyType[str, Metric]:
         """Returns all registered metrics in this context."""
-        return MappingProxyType(self._metrics)
+        return self._project.metrics
 
     @property
     def standalone_audits(self) -> MappingProxyType[str, StandaloneAudit]:
         """Returns all registered standalone audits in this context."""
-        return MappingProxyType(self._standalone_audits)
+        return self._project.standalone_audits
 
     @property
     def models_with_tests(self) -> t.Set[str]:
         """Returns all models with tests in this context."""
-        return self._models_with_tests
+        return self._project.models_with_tests
 
     @property
     def snapshots(self) -> t.Dict[str, Snapshot]:
@@ -1239,7 +1009,7 @@ class GenericContext(BaseContext, t.Generic[C]):
     @property
     def requirements(self) -> t.Dict[str, str]:
         """Returns the Python dependencies of the project loaded in this context."""
-        return self._requirements.copy()
+        return self._project.requirements
 
     @cached_property
     def default_catalog(self) -> t.Optional[str]:
@@ -1270,47 +1040,15 @@ class GenericContext(BaseContext, t.Generic[C]):
         Returns:
             The rendered expression.
         """
-        execution_time = execution_time or now()
-
         model = self.get_model(model_or_snapshot, raise_if_missing=True)
-
-        if expand and not isinstance(expand, bool):
-            expand = {
-                normalize_model_name(
-                    x, default_catalog=self.default_catalog, dialect=self.default_dialect
-                )
-                for x in expand
-            }
-
-        expand = self.dag.upstream(model.fqn) if expand is True else expand or []
-
-        if model.is_seed:
-            import pandas as pd
-
-            df = next(
-                model.render(
-                    context=self.execution_context(
-                        engine_adapter=self._get_engine_adapter(model.gateway)
-                    ),
-                    start=start,
-                    end=end,
-                    execution_time=execution_time,
-                    **kwargs,
-                )
-            )
-            return next(pandas_to_sql(t.cast(pd.DataFrame, df), model.columns_to_types))
-
-        snapshots = self.snapshots
-        deployability_index = DeployabilityIndex.create(snapshots.values(), start=start)
-
-        return model.render_query_or_raise(
+        return self._project.render(
+            model,
+            snapshots=self.snapshots,
+            engine_adapter=self._get_engine_adapter(model.gateway),
             start=start,
             end=end,
             execution_time=execution_time,
-            snapshots=snapshots,
             expand=expand,
-            deployability_index=deployability_index,
-            engine_adapter=self._get_engine_adapter(model.gateway),
             **kwargs,
         )
 
@@ -1378,50 +1116,14 @@ class GenericContext(BaseContext, t.Generic[C]):
         **kwargs: t.Any,
     ) -> bool:
         """Format all SQL models and audits."""
-        filtered_targets = [
-            target
-            for target in chain(self._models.values(), self._audits.values())
-            if target._path is not None
-            and target._path.suffix == ".sql"
-            and (not paths or any(target._path.samefile(p) for p in paths))
-        ]
-        unformatted_file_paths = []
-
-        for target in filtered_targets:
-            if (
-                target._path is None or target.formatting is False
-            ):  # introduced to satisfy type checker as still want to pull filter out as many targets as possible before loop
-                continue
-
-            mode = "r" if check else "r+"
-            with open(target._path, mode, encoding="utf-8") as file:
-                before = file.read()
-
-                after = self._format(
-                    target,
-                    before,
-                    transpile=transpile,
-                    rewrite_casts=rewrite_casts,
-                    append_newline=append_newline,
-                    **kwargs,
-                )
-
-                if not check:
-                    file.seek(0)
-                    file.write(after)
-                    file.truncate()
-                elif before != after:
-                    unformatted_file_paths.append(target._path)
-
-        if unformatted_file_paths:
-            for path in unformatted_file_paths:
-                self.console.log_status_update(f"{path} needs reformatting.")
-            self.console.log_status_update(
-                f"\n{len(unformatted_file_paths)} file(s) need reformatting."
-            )
-            return False
-
-        return True
+        return self._project.format(
+            transpile=transpile,
+            rewrite_casts=rewrite_casts,
+            append_newline=append_newline,
+            check=check,
+            paths=paths,
+            **kwargs,
+        )
 
     def _format(
         self,
@@ -1433,33 +1135,14 @@ class GenericContext(BaseContext, t.Generic[C]):
         append_newline: t.Optional[bool] = None,
         **kwargs: t.Any,
     ) -> str:
-        expressions = parse(before, default_dialect=self.config_for_node(target).dialect)
-        if transpile and is_meta_expression(expressions[0]):
-            for prop in expressions[0].expressions:
-                if prop.name.lower() == "dialect":
-                    prop.replace(
-                        exp.Property(
-                            this="dialect",
-                            value=exp.Literal.string(transpile or target.dialect),
-                        )
-                    )
-
-        format_config = self.config_for_node(target).format
-        after = format_model_expressions(
-            expressions,
-            transpile or target.dialect,
-            rewrite_casts=(
-                rewrite_casts if rewrite_casts is not None else not format_config.no_rewrite_casts
-            ),
-            **{**format_config.generator_options, **kwargs},
+        return self._project.format_file(
+            target,
+            before,
+            transpile=transpile,
+            rewrite_casts=rewrite_casts,
+            append_newline=append_newline,
+            **kwargs,
         )
-
-        if append_newline is None:
-            append_newline = format_config.append_newline
-        if append_newline:
-            after += "\n"
-
-        return after
 
     @python_api_analytics
     def plan(
@@ -1682,299 +1365,37 @@ class GenericContext(BaseContext, t.Generic[C]):
         Returns:
             The plan builder.
         """
-        kwargs: t.Dict[str, t.Optional[UserProvidedFlags]] = {
-            "start": start,
-            "end": end,
-            "execution_time": execution_time,
-            "create_from": create_from,
-            "skip_tests": skip_tests,
-            "test_changed_only": test_changed_only,
-            "restate_models": list(restate_models) if restate_models is not None else None,
-            "no_gaps": no_gaps,
-            "skip_backfill": skip_backfill,
-            "empty_backfill": empty_backfill,
-            "forward_only": forward_only,
-            "allow_destructive_models": list(allow_destructive_models)
-            if allow_destructive_models is not None
-            else None,
-            "allow_additive_models": list(allow_additive_models)
-            if allow_additive_models is not None
-            else None,
-            "no_auto_categorization": no_auto_categorization,
-            "effective_from": effective_from,
-            "include_unmodified": include_unmodified,
-            "select_models": list(select_models) if select_models is not None else None,
-            "backfill_models": list(backfill_models) if backfill_models is not None else None,
-            "enable_preview": enable_preview,
-            "preview_start": preview_start,
-            "preview_min_intervals": preview_min_intervals,
-            "run": run,
-            "diff_rendered": diff_rendered,
-            "skip_linter": skip_linter,
-            "min_intervals": min_intervals,
-        }
-        user_provided_flags: t.Dict[str, UserProvidedFlags] = {
-            k: v for k, v in kwargs.items() if v is not None
-        }
-
-        skip_tests = explain or skip_tests or False
-        test_changed_only = test_changed_only or False
-
-        if skip_tests and test_changed_only:
-            raise PlanError("Cannot combine --skip-tests with --test-changed-only.")
-
-        no_gaps = no_gaps or False
-        skip_backfill = skip_backfill or False
-        empty_backfill = empty_backfill or False
-        run = run or False
-        diff_rendered = diff_rendered or False
-        skip_linter = skip_linter or False
-        min_intervals = min_intervals or 0
-
-        environment = environment or self.config.default_target_environment
-        environment = Environment.sanitize_name(environment)
-        is_dev = environment != c.PROD
-
-        if include_unmodified is None:
-            include_unmodified = self.config.plan.include_unmodified
-
-        if skip_backfill and not no_gaps and not is_dev:
-            # note: we deliberately don't mention the --no-gaps flag in case the plan came from the sqlmesh_dbt command
-            # todo: perhaps we could have better error messages if we check sys.argv[0] for which cli is running?
-            self.console.log_warning(
-                "Skipping the backfill stage for production can lead to unexpected results, such as tables being empty or incremental data with non-contiguous time ranges being made available.\n"
-                "If you are doing this deliberately to create an empty version of a table to test a change, please consider using Virtual Data Environments instead."
-            )
-
-        if not skip_linter:
-            self.lint_models()
-
-        environment_ttl = (
-            self.environment_ttl if environment not in self.pinned_environments else None
-        )
-
-        model_selector = self._new_selector()
-
-        if allow_destructive_models:
-            expanded_destructive_models = model_selector.expand_model_selections(
-                allow_destructive_models
-            )
-        else:
-            expanded_destructive_models = None
-
-        if allow_additive_models:
-            expanded_additive_models = model_selector.expand_model_selections(allow_additive_models)
-        else:
-            expanded_additive_models = None
-
-        if backfill_models:
-            backfill_models = model_selector.expand_model_selections(backfill_models)
-        else:
-            backfill_models = None
-
-        models_override: t.Optional[UniqueKeyDict[str, Model]] = None
-        selected_fqns: t.Set[str] = set()
-        selected_deletion_fqns: t.Set[str] = set()
-        if select_models:
-            try:
-                models_override, selected_fqns = model_selector.select_models(
-                    select_models,
-                    environment,
-                    fallback_env_name=create_from or c.PROD,
-                    ensure_finalized_snapshots=self.config.plan.use_finalized_state,
-                )
-            except SQLMeshError as e:
-                logger.exception(e)  # ensure the full stack trace is logged
-                raise PlanError(
-                    f"{e}\nCheck the SQLMesh log file for the full stack trace.\nIf the model has been fixed locally, please ensure that the --select-model expression includes it."
-                )
-            if not backfill_models:
-                # Only backfill selected models unless explicitly specified.
-                backfill_models = model_selector.expand_model_selections(select_models)
-
-            if not backfill_models:
-                # The selection matched nothing locally. Check whether it matched models
-                # in the deployed environment that were deleted locally.
-                selected_deletion_fqns = selected_fqns - set(self._models)
-
-        expanded_restate_models = None
-        if restate_models is not None:
-            # Restatements operate entirely against state. Build a dedicated
-            # selector over the union of local and environment models so that
-            # both name lookup and upstream expansion (e.g. ``-r '+model'``)
-            # reach dependencies that only exist in the target environment.
-            env_models_for_restate = model_selector._load_env_models(
-                environment,
-                fallback_env_name=create_from or c.PROD,
-                ensure_finalized_snapshots=self.config.plan.use_finalized_state,
-            )
-            restate_models_combined: UniqueKeyDict[str, Model] = UniqueKeyDict("models")
-            for fqn, model in {**env_models_for_restate, **self._models}.items():
-                restate_models_combined[fqn] = model
-            restate_dag: DAG[str] = DAG()
-            for fqn, model in restate_models_combined.items():
-                restate_dag.add(fqn, model.depends_on)
-            restate_selector = self._new_selector(models=restate_models_combined, dag=restate_dag)
-            expanded_restate_models = restate_selector.expand_model_selections(restate_models)
-
-        if (restate_models is not None and not expanded_restate_models) or (
-            backfill_models is not None and not backfill_models and not selected_deletion_fqns
-        ):
-            raise PlanError(
-                "Selector did not return any models. Please check your model selection and try again."
-            )
-
-        if always_include_local_changes is None:
-            # default behaviour - if restatements are detected; we operate entirely out of state and ignore local changes
-            force_no_diff = restate_models is not None or (
-                backfill_models is not None and not backfill_models and not selected_deletion_fqns
-            )
-        else:
-            force_no_diff = not always_include_local_changes
-
-        snapshots = self._snapshots(models_override)
-        context_diff = self._context_diff(
-            environment or c.PROD,
-            snapshots=snapshots,
-            create_from=create_from,
-            force_no_diff=force_no_diff,
-            ensure_finalized_snapshots=self.config.plan.use_finalized_state,
-            diff_rendered=diff_rendered,
-            always_recreate_environment=self.config.plan.always_recreate_environment,
-        )
-        modified_model_names = {
-            *context_diff.modified_snapshots,
-            *[s.name for s in context_diff.added],
-        }
-
-        plan_test_model_names: t.Set[str] = {
-            *modified_model_names,
-            *(expanded_restate_models or set()),
-        }
-        if select_models and test_changed_only:
-            plan_test_model_names &= selected_fqns
-
-        self._run_plan_tests(
-            skip_tests=skip_tests,
-            test_changed_only=test_changed_only,
-            model_names=plan_test_model_names,
-        )
-
-        if (
-            is_dev
-            and not include_unmodified
-            and backfill_models is None
-            and expanded_restate_models is None
-        ):
-            # Only backfill modified and added models.
-            # This ensures that no models outside the impacted sub-DAG(s) will be backfilled unexpectedly.
-            backfill_models = modified_model_names or None
-
-        max_interval_end_per_model = None
-        default_start, default_end = None, None
-        if not run:
-            ignore_cron = False
-            max_interval_end_per_model = self._get_max_interval_end_per_model(
-                snapshots, backfill_models
-            )
-            # If no end date is specified, use the max interval end from prod
-            # to prevent unintended evaluation of the entire DAG.
-            default_start, default_end = self._get_plan_default_start_end(
-                snapshots,
-                max_interval_end_per_model,
-                backfill_models,
-                modified_model_names,
-                execution_time or now(),
-            )
-
-            execution_time_ts = to_timestamp(execution_time) if execution_time is not None else None
-            if (
-                execution_time_ts is not None
-                and end is None
-                and default_end is not None
-                and execution_time_ts > default_end
-            ):
-                # An explicit execution time is the plan's effective "now", so the default end may
-                # extend past the recorded prod frontier (as an explicit `end` already does via
-                # PlanBuilder.override_end). Raising every per-model cap to it keeps a plain
-                # `plan --execution-time X` in step with `plan --run --execution-time X`, which
-                # already runs with no caps.
-                default_end = execution_time_ts
-                execution_time_dt = to_datetime(execution_time_ts)
-                max_interval_end_per_model = {
-                    model_fqn: max(interval_end, execution_time_dt)
-                    for model_fqn, interval_end in max_interval_end_per_model.items()
-                }
-
-            # Refresh snapshot intervals to ensure that they are up to date with values reflected in the max_interval_end_per_model.
-            self.state_sync.refresh_snapshot_intervals(context_diff.snapshots.values())
-
-        start_override_per_model = self._calculate_start_override_per_model(
-            min_intervals,
-            start or default_start,
-            end or default_end,
-            execution_time or now(),
-            backfill_models,
-            snapshots,
-            max_interval_end_per_model,
-        )
-
-        if not self.config.virtual_environment_mode.is_full:
-            forward_only = True
-        elif forward_only is None:
-            forward_only = self.config.plan.forward_only
-
-        # When handling prod restatements, only clear intervals from other model versions if we are using full virtual environments
-        # If we are not, then there is no point, because none of the data in dev environments can be promoted by definition
-        restate_all_snapshots = (
-            expanded_restate_models is not None
-            and not is_dev
-            and self.config.virtual_environment_mode.is_full
-        )
-
-        return self.PLAN_BUILDER_TYPE(
-            context_diff=context_diff,
+        return self._planner().plan_builder(
+            environment,
             start=start,
             end=end,
             execution_time=execution_time,
-            apply=self.apply,
-            restate_models=expanded_restate_models,
-            restate_all_snapshots=restate_all_snapshots,
-            backfill_models=backfill_models,
+            create_from=create_from,
+            skip_tests=skip_tests,
+            test_changed_only=test_changed_only,
+            restate_models=restate_models,
             no_gaps=no_gaps,
             skip_backfill=skip_backfill,
             empty_backfill=empty_backfill,
-            is_dev=is_dev,
             forward_only=forward_only,
-            allow_destructive_models=expanded_destructive_models,
-            allow_additive_models=expanded_additive_models,
-            environment_ttl=environment_ttl,
-            environment_suffix_target=self.config.environment_suffix_target,
-            environment_catalog_mapping=self.environment_catalog_mapping,
-            categorizer_config=categorizer_config or self.auto_categorize_changes,
-            auto_categorization_enabled=not no_auto_categorization,
+            allow_destructive_models=allow_destructive_models,
+            allow_additive_models=allow_additive_models,
+            no_auto_categorization=no_auto_categorization,
             effective_from=effective_from,
             include_unmodified=include_unmodified,
-            default_start=default_start,
-            default_end=default_end,
-            enable_preview=(
-                enable_preview if enable_preview is not None else self._plan_preview_enabled
-            ),
+            select_models=select_models,
+            backfill_models=backfill_models,
+            categorizer_config=categorizer_config,
+            enable_preview=enable_preview,
             preview_start=preview_start,
-            preview_min_intervals=preview_min_intervals or 0,
-            end_bounded=not run,
-            ensure_finalized_snapshots=self.config.plan.use_finalized_state,
-            start_override_per_model=start_override_per_model,
-            end_override_per_model=max_interval_end_per_model,
-            console=self.console,
-            user_provided_flags=user_provided_flags,
-            selected_models={
-                dbt_unique_id
-                for model in model_selector.expand_model_selections(select_models or "*")
-                if (dbt_unique_id := snapshots[model].node.dbt_unique_id)
-            },
-            explain=explain or False,
-            ignore_cron=ignore_cron or False,
+            preview_min_intervals=preview_min_intervals,
+            run=run,
+            diff_rendered=diff_rendered,
+            skip_linter=skip_linter,
+            explain=explain,
+            ignore_cron=ignore_cron,
+            min_intervals=min_intervals,
+            always_include_local_changes=always_include_local_changes,
         )
 
     def apply(
@@ -2068,26 +1489,7 @@ class GenericContext(BaseContext, t.Generic[C]):
         Returns:
             True if there are changes, False otherwise.
         """
-        environment = environment or self.config.default_target_environment
-        environment = Environment.sanitize_name(environment)
-        context_diff = self._context_diff(environment)
-        self.console.show_environment_difference_summary(
-            context_diff,
-            no_diff=not detailed,
-        )
-        if context_diff.has_changes:
-            self.console.show_model_difference_summary(
-                context_diff,
-                EnvironmentNamingInfo.from_environment_catalog_mapping(
-                    self.environment_catalog_mapping,
-                    name=environment,
-                    suffix_target=self.config.environment_suffix_target,
-                    normalize_name=context_diff.normalize_environment_name,
-                ),
-                self.default_catalog,
-                no_diff=not detailed,
-            )
-        return context_diff.has_changes
+        return self._planner().diff(environment, detailed=detailed)
 
     @python_api_analytics
     def table_diff(
@@ -2355,11 +1757,7 @@ class GenericContext(BaseContext, t.Generic[C]):
         Returns:
             An html object that renders the dag.
         """
-        dag = (
-            self.dag.prune(*self._new_selector().expand_model_selections(select_models))
-            if select_models
-            else self.dag
-        )
+        dag = self._project.get_dag(select_models)
 
         nodes = {}
         edges: t.List[t.Dict] = []
@@ -2451,13 +1849,11 @@ class GenericContext(BaseContext, t.Generic[C]):
                 register_comments_override=False
             )
 
-            generate_test(
-                model=model_to_test,
-                input_queries=input_queries,
-                models=self._models,
+            self._project.create_test(
+                model_to_test,
+                input_queries,
                 engine_adapter=self._get_engine_adapter(model_to_test.gateway),
                 test_engine_adapter=test_adapter,
-                project_path=self.path,
                 overwrite=overwrite,
                 variables=variables,
                 path=path,
@@ -3083,16 +2479,9 @@ class GenericContext(BaseContext, t.Generic[C]):
             for fqn, snapshot in self.snapshots.items()
         }
 
-    @cached_property
+    @property
     def cache_dir(self) -> Path:
-        if self.config.cache_dir:
-            cache_path = Path(self.config.cache_dir)
-            if cache_path.is_absolute():
-                return cache_path
-            return self.path / cache_path
-
-        # Default to .cache directory in the project path
-        return self.path / c.CACHE
+        return self._project.cache_dir
 
     @cached_property
     def engine_adapters(self) -> t.Dict[str, EngineAdapter]:
@@ -3156,35 +2545,26 @@ class GenericContext(BaseContext, t.Generic[C]):
             raise SQLMeshError(f"Gateway '{gateway}' not found in the available engine adapters.")
         return self.engine_adapter
 
+    def _planner(self) -> Planner:
+        """A planner over the loaded project and this context's state."""
+        return Planner(
+            self._project,
+            self.state_reader,
+            console=self.console,
+            environment_ttl=self.environment_ttl,
+            pinned_environments=self.pinned_environments,
+            auto_categorize_changes=self.auto_categorize_changes,
+            environment_catalog_mapping=lambda: self.environment_catalog_mapping,
+            plan_preview_enabled=lambda: self._plan_preview_enabled,
+            run_tests=self._run_plan_tests,
+            apply=self.apply,
+            plan_builder_type=self.PLAN_BUILDER_TYPE,
+        )
+
     def _snapshots(
         self, models_override: t.Optional[UniqueKeyDict[str, Model]] = None
     ) -> t.Dict[str, Snapshot]:
-        nodes = {**(models_override or self._models), **self._standalone_audits}
-        snapshots = self._nodes_to_snapshots(nodes)
-        stored_snapshots = self.state_reader.get_snapshots(snapshots.values())
-
-        unrestorable_snapshots = {
-            snapshot
-            for snapshot in stored_snapshots.values()
-            if snapshot.name in nodes and snapshot.unrestorable
-        }
-        if unrestorable_snapshots:
-            for snapshot in unrestorable_snapshots:
-                logger.info(
-                    "Found a unrestorable snapshot %s. Restamping the model...", snapshot.name
-                )
-                node = nodes[snapshot.name]
-                nodes[snapshot.name] = node.copy(
-                    update={"stamp": f"revert to {snapshot.identifier}"}
-                )
-            snapshots = self._nodes_to_snapshots(nodes)
-            stored_snapshots = self.state_reader.get_snapshots(snapshots.values())
-
-        for snapshot in stored_snapshots.values():
-            # Keep the original model instance to preserve the query cache.
-            snapshot.node = snapshots[snapshot.name].node
-
-        return {name: stored_snapshots.get(s.snapshot_id, s) for name, s in snapshots.items()}
+        return self._planner().snapshots(models_override)
 
     def _context_diff(
         self,
@@ -3196,22 +2576,13 @@ class GenericContext(BaseContext, t.Generic[C]):
         diff_rendered: bool = False,
         always_recreate_environment: bool = False,
     ) -> ContextDiff:
-        environment = Environment.sanitize_name(environment)
-        if force_no_diff:
-            return ContextDiff.create_no_diff(environment, self.state_reader)
-
-        return ContextDiff.create(
+        return self._planner().context_diff(
             environment,
-            snapshots=snapshots or self.snapshots,
-            create_from=create_from or c.PROD,
-            state_reader=self.state_reader,
-            provided_requirements=self._requirements,
-            excluded_requirements=self._excluded_requirements,
+            snapshots=snapshots,
+            create_from=create_from,
+            force_no_diff=force_no_diff,
             ensure_finalized_snapshots=ensure_finalized_snapshots,
             diff_rendered=diff_rendered,
-            environment_statements=self._environment_statements,
-            gateway_managed_virtual_layer=self.config.gateway_managed_virtual_layer,
-            infer_python_dependencies=self.config.infer_python_dependencies,
             always_recreate_environment=always_recreate_environment,
         )
 
@@ -3408,15 +2779,7 @@ class GenericContext(BaseContext, t.Generic[C]):
     def _new_selector(
         self, models: t.Optional[UniqueKeyDict[str, Model]] = None, dag: t.Optional[DAG[str]] = None
     ) -> Selector:
-        return self._selector_cls(
-            self.state_reader,
-            models=models or self._models,
-            context_path=self.path,
-            dag=dag,
-            default_catalog=self.default_catalog,
-            dialect=self.default_dialect,
-            cache_dir=self.cache_dir,
-        )
+        return self._project.new_selector(models=models, dag=dag)
 
     def _register_notification_targets(self) -> None:
         event_notifications = collections.defaultdict(set)
@@ -3435,10 +2798,7 @@ class GenericContext(BaseContext, t.Generic[C]):
         )
 
     def _load_materializations(self) -> None:
-        if not self._materializations_loaded:
-            for loader in self._loaders:
-                loader.load_materializations()
-            self._materializations_loaded = True
+        self._project.load_materializations()
 
     def _select_models_for_run(
         self,
@@ -3458,33 +2818,9 @@ class GenericContext(BaseContext, t.Generic[C]):
             result = set(dag.subdag(*result))
         return result
 
-    @cached_property
+    @property
     def _project_type(self) -> str:
-        project_types = {
-            c.DBT if loader.__class__.__name__.lower().startswith(c.DBT) else c.NATIVE
-            for loader in self._loaders
-        }
-        return c.HYBRID if len(project_types) > 1 else first(project_types)
-
-    def _nodes_to_snapshots(self, nodes: t.Dict[str, Node]) -> t.Dict[str, Snapshot]:
-        snapshots: t.Dict[str, Snapshot] = {}
-        fingerprint_cache: t.Dict[str, SnapshotFingerprint] = {}
-
-        for node in nodes.values():
-            kwargs: t.Dict[str, t.Any] = {}
-            if node.project in self._projects:
-                config = self.config_for_node(node)
-                kwargs["ttl"] = config.snapshot_ttl
-                kwargs["table_naming_convention"] = config.physical_table_naming_convention
-
-            snapshot = Snapshot.from_node(
-                node,
-                nodes=nodes,
-                cache=fingerprint_cache,
-                **kwargs,
-            )
-            snapshots[snapshot.name] = snapshot
-        return snapshots
+        return self._project.project_type
 
     def _node_or_snapshot_to_fqn(self, node_or_snapshot: NodeOrSnapshot) -> str:
         if isinstance(node_or_snapshot, Snapshot):
@@ -3508,194 +2844,6 @@ class GenericContext(BaseContext, t.Generic[C]):
         # the maximum timestamp value in the target table.
         return self._project_type == c.NATIVE or self.engine_adapter.SUPPORTS_CLONING
 
-    def _get_plan_default_start_end(
-        self,
-        snapshots: t.Dict[str, Snapshot],
-        max_interval_end_per_model: t.Dict[str, datetime],
-        backfill_models: t.Optional[t.Set[str]],
-        modified_model_names: t.Set[str],
-        execution_time: t.Optional[TimeLike] = None,
-    ) -> t.Tuple[t.Optional[int], t.Optional[int]]:
-        # exclude seeds so their stale interval ends does not become the default plan end date
-        # when they're the only ones that contain intervals in this plan
-        non_seed_interval_ends = {
-            model_fqn: end
-            for model_fqn, end in max_interval_end_per_model.items()
-            if model_fqn not in snapshots or not snapshots[model_fqn].is_seed
-        }
-        if not non_seed_interval_ends:
-            return None, None
-
-        default_end = to_timestamp(max(non_seed_interval_ends.values()))
-        default_start: t.Optional[int] = None
-        # Infer the default start by finding the smallest interval start that corresponds to the default end.
-        for model_name in backfill_models or modified_model_names or max_interval_end_per_model:
-            if model_name not in snapshots:
-                continue
-            node = snapshots[model_name].node
-            interval_unit = node.interval_unit
-            default_start = min(
-                default_start or sys.maxsize,
-                to_timestamp(
-                    interval_unit.cron_prev(
-                        interval_unit.cron_floor(
-                            max_interval_end_per_model.get(
-                                model_name, node.cron_floor(default_end)
-                            ),
-                        ),
-                        estimate=True,
-                    )
-                ),
-            )
-
-        if execution_time and to_timestamp(default_end) > to_timestamp(execution_time):
-            # the end date can't be in the future, which can happen if a specific `execution_time` is set and prod intervals
-            # are newer than it
-            default_end = to_timestamp(execution_time)
-
-        return default_start, default_end
-
-    def _calculate_start_override_per_model(
-        self,
-        min_intervals: t.Optional[int],
-        plan_start: t.Optional[TimeLike],
-        plan_end: t.Optional[TimeLike],
-        plan_execution_time: TimeLike,
-        backfill_model_fqns: t.Optional[t.Set[str]],
-        snapshots_by_model_fqn: t.Dict[str, Snapshot],
-        end_override_per_model: t.Optional[t.Dict[str, datetime]],
-    ) -> t.Dict[str, datetime]:
-        if not min_intervals or not backfill_model_fqns or not plan_start:
-            # If there are no models to backfill, there are no intervals to consider for backfill, so we dont need to consider a minimum number
-            # If the plan doesnt have a start date, all intervals are considered already so we dont need to consider a minimum number
-            # If we dont have a minimum number of intervals to consider, then we dont need to adjust the start date on a per-model basis
-            return {}
-
-        start_overrides: t.Dict[str, datetime] = {}
-        end_override_per_model = end_override_per_model or {}
-
-        plan_execution_time_dt = to_datetime(plan_execution_time)
-        plan_start_dt = to_datetime(plan_start, relative_base=plan_execution_time_dt)
-        plan_end_dt = to_datetime(
-            plan_end or plan_execution_time_dt, relative_base=plan_execution_time_dt
-        )
-
-        # we need to take the DAG into account so that parent models can be expanded to cover at least as much as their children
-        # for example, A(hourly) <- B(daily)
-        # if min_intervals=1, A would have 1 hour and B would have 1 day
-        # but B depends on A so in order for B to have 1 valid day, A needs to be expanded to 24 hours
-        backfill_dag: DAG[str] = DAG()
-        for fqn in backfill_model_fqns:
-            backfill_dag.add(
-                fqn,
-                [
-                    p.name
-                    for p in snapshots_by_model_fqn[fqn].parents
-                    if p.name in backfill_model_fqns
-                ],
-            )
-
-        # start from the leaf nodes and work back towards the root because the min_start at the root node is determined by the calculated starts in the leaf nodes
-        reversed_dag = backfill_dag.reversed
-        graph = reversed_dag.graph
-
-        for model_fqn in reversed_dag:
-            # Get the earliest start from all immediate children of this snapshot
-            # this works because topological ordering guarantees that they've already been visited
-            # and we always set a start override
-            min_child_start = min(
-                [start_overrides[immediate_child_fqn] for immediate_child_fqn in graph[model_fqn]],
-                default=plan_start_dt,
-            )
-
-            snapshot = snapshots_by_model_fqn.get(model_fqn)
-
-            if not snapshot:
-                continue
-
-            starting_point = end_override_per_model.get(model_fqn, plan_end_dt)
-            if node_end := snapshot.node.end:
-                # if we dont do this, if the node end is a *date* (as opposed to a timestamp)
-                # we end up incorrectly winding back an extra day
-                node_end_dt = make_exclusive(node_end)
-
-                if node_end_dt < plan_end_dt:
-                    # if the model has an end date that has already elapsed, use that as a starting point for calculating min_intervals
-                    # instead of the plan end. If we use the plan end, we will return intervals in the future which are invalid
-                    starting_point = node_end_dt
-
-            snapshot_start = snapshot.node.cron_floor(starting_point)
-
-            for _ in range(min_intervals):
-                # wind back the starting point by :min_intervals intervals to arrive at the minimum snapshot start date
-                snapshot_start = snapshot.node.cron_prev(snapshot_start)
-
-            start_overrides[model_fqn] = min(min_child_start, snapshot_start)
-
-        return start_overrides
-
-    def _get_max_interval_end_per_model(
-        self, snapshots: t.Dict[str, Snapshot], backfill_models: t.Optional[t.Set[str]]
-    ) -> t.Dict[str, datetime]:
-        models_for_interval_end = (
-            self._get_models_for_interval_end(snapshots, backfill_models)
-            if backfill_models is not None
-            else None
-        )
-        return {
-            model_fqn: to_datetime(ts)
-            for model_fqn, ts in self.state_sync.max_interval_end_per_model(
-                c.PROD,
-                models=models_for_interval_end,
-                ensure_finalized_snapshots=self.config.plan.use_finalized_state,
-            ).items()
-        }
-
-    @staticmethod
-    def _get_models_for_interval_end(
-        snapshots: t.Dict[str, Snapshot], backfill_models: t.Set[str]
-    ) -> t.Set[str]:
-        models_for_interval_end = set()
-        models_stack = list(backfill_models)
-        while models_stack:
-            next_model = models_stack.pop()
-            if next_model not in snapshots:
-                continue
-            models_for_interval_end.add(next_model)
-            models_stack.extend(
-                s.name
-                for s in snapshots[next_model].parents
-                if s.name not in models_for_interval_end
-            )
-        return models_for_interval_end
-
-    def _models_for_paths(self, paths: t.List[Path]) -> t.List[Model]:
-        """Resolves model file paths to the loaded models defined in them.
-
-        Raises:
-            SQLMeshError: If any of the paths doesn't define a model.
-        """
-        models_by_path: t.Dict[Path, t.List[Model]] = collections.defaultdict(list)
-        for model in self._models.values():
-            if model._path is not None:
-                models_by_path[model._path.resolve()].append(model)
-
-        models = []
-        unknown_paths = []
-        for path in paths:
-            path_models = models_by_path.get(path.resolve())
-            if path_models:
-                models.extend(path_models)
-            else:
-                unknown_paths.append(str(path))
-
-        if unknown_paths:
-            raise SQLMeshError(
-                f"No models were found at the following path(s): {', '.join(unknown_paths)}"
-            )
-
-        return models
-
     def lint_models(
         self,
         models: t.Optional[t.Iterable[t.Union[str, Model]]] = None,
@@ -3717,87 +2865,12 @@ class GenericContext(BaseContext, t.Generic[C]):
                 pre-commit pass. Calling this from the Python API with relative paths therefore
                 only works from inside the project directory.
         """
-        models = list(models) if models is not None else []
-        target_paths = [Path(path) for path in paths] if paths is not None else []
-
-        # Fail fast on a mistyped path instead of loading and linting the whole project.
-        directory_paths = [str(path) for path in target_paths if path.is_dir()]
-        if directory_paths:
-            raise SQLMeshError(
-                f"Expected model files but got director{'ies' if len(directory_paths) > 1 else 'y'}: "
-                f"{', '.join(directory_paths)}. Pass the model files themselves."
-            )
-
-        missing_paths = [str(path) for path in target_paths if not path.is_file()]
-        if missing_paths:
-            raise SQLMeshError(
-                f"No models were found at the following path(s): {', '.join(missing_paths)}"
-            )
-
-        use_project_index = (
-            self.config.linter.use_project_index if use_project_index is None else use_project_index
+        return self._project.lint_models(
+            models,
+            raise_on_error=raise_on_error,
+            use_project_index=use_project_index,
+            paths=paths,
         )
-        scoped = use_project_index and bool(models or target_paths)
-
-        target_fqns = (
-            {
-                normalize_model_name(
-                    model,
-                    default_catalog=self.default_catalog,
-                    dialect=self.default_dialect,
-                )
-                if isinstance(model, str)
-                else model.fqn
-                for model in models
-            }
-            if scoped
-            else None
-        )
-        target_model_paths = (
-            {path.resolve() for path in target_paths} if scoped and target_paths else None
-        )
-
-        # An already-loaded context does not otherwise enter the loading path. Reload when
-        # indexed linting is requested for specific models so the scope is actually applied.
-        if not self._loaded or scoped:
-            self.load(
-                model_fqns=target_fqns,
-                use_project_index=use_project_index,
-                model_paths=target_model_paths,
-            )
-
-        found_error = False
-
-        model_list: t.Iterable[Model]
-        if models or target_paths:
-            # A model selected both by name and by path must only be linted once.
-            selected_models: t.Dict[str, Model] = {}
-            for model in models:
-                selected_model = self.get_model(model, raise_if_missing=True)
-                selected_models[selected_model.fqn] = selected_model
-            for selected_model in self._models_for_paths(target_paths):
-                selected_models[selected_model.fqn] = selected_model
-            model_list = selected_models.values()
-        else:
-            model_list = self.models.values()
-
-        all_violations = []
-        for model in model_list:
-            # Linter may be `None` if the context is not loaded yet
-            if linter := self._linters.get(model.project):
-                lint_violation, violations = (
-                    linter.lint_model(model, self, console=self.console) or found_error
-                )
-                if lint_violation:
-                    found_error = True
-                all_violations.extend(violations)
-
-        if raise_on_error and found_error:
-            raise LinterError(
-                "Linter detected errors in the code. Please fix them before proceeding."
-            )
-
-        return all_violations
 
     def _tests_by_absolute_model_path(self) -> t.Dict[str, t.List[ModelTestMetadata]]:
         """Map each model file to the tests that target the model(s) defined in it."""

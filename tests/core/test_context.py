@@ -3382,7 +3382,7 @@ def test_lint_models_scoped_schema_resolution(tmp_path: pathlib.Path) -> None:
     # Case: Without the opt-in, linting a specific model preserves the full-load behavior.
     ctx = create_context()
     with patch(
-        "sqlmesh.core.context.update_model_schemas", wraps=update_model_schemas
+        "sqlmesh.core.project_loader.update_model_schemas", wraps=update_model_schemas
     ) as schemas_mock:
         violations = ctx.lint_models(["b"])
 
@@ -3394,7 +3394,7 @@ def test_lint_models_scoped_schema_resolution(tmp_path: pathlib.Path) -> None:
     # upstream dependencies. The initial full file load also creates the index.
     ctx = create_context()
     with patch(
-        "sqlmesh.core.context.update_model_schemas", wraps=update_model_schemas
+        "sqlmesh.core.project_loader.update_model_schemas", wraps=update_model_schemas
     ) as schemas_mock:
         violations = ctx.lint_models(["b"], use_project_index=True)
 
@@ -3461,7 +3461,7 @@ def test_lint_models_scoped_schema_resolution(tmp_path: pathlib.Path) -> None:
     # Case: Linting without a model selection triggers a full load and lints every model.
     ctx = create_context()
     with patch(
-        "sqlmesh.core.context.update_model_schemas", wraps=update_model_schemas
+        "sqlmesh.core.project_loader.update_model_schemas", wraps=update_model_schemas
     ) as schemas_mock:
         with pytest.raises(
             LinterError,
