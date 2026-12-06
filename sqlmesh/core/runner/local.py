@@ -7,11 +7,12 @@ import logging
 import time
 import typing as t
 
+from sqlmesh.core import events
 from sqlmesh.core.execution_observation import action, execution_context_factory
 from sqlmesh.core.plan.definition import EvaluatablePlan
 from sqlmesh.core.runner.base import Runner
 from sqlmesh.core.runner.compile import RunRequest, compile_plan, compile_run
-from sqlmesh.core.runner.execute import execute, graph_snapshots
+from sqlmesh.core.runner.execute import execute
 from sqlmesh.core.runner.runtime import Runtime
 from sqlmesh.core.runner.units import (
     CreateTable,
@@ -19,7 +20,7 @@ from sqlmesh.core.runner.units import (
     UnitResult,
     WorkGraph,
 )
-from sqlmesh.core.snapshot import Snapshot
+from sqlmesh.core.snapshot import SnapshotId
 from sqlmesh.core.snapshot.definition import Interval
 from sqlmesh.utils import CompletionStatus
 from sqlmesh.utils.concurrency import NodeExecutionFailedError, concurrent_apply_to_dag
@@ -120,7 +121,7 @@ class LocalRunner(Runner):
 
         Edges to units outside `unit_ids` are ignored: the caller ran those already.
         """
-        console = self.runtime.console
+        runtime = self.runtime
         results = {} if results is None else results
 
         def run_unit(unit_id: str) -> None:
@@ -145,10 +146,12 @@ class LocalRunner(Runner):
             isinstance(graph.units[u], (EvaluateSnapshot, CreateTable)) for u in selected
         )
         if has_work:
-            console.start_evaluation_progress(
-                _batches_per_snapshot(graph, selected, graph_snapshots(graph, self.runtime)),
-                graph.naming_info,
-                self.runtime.default_catalog,
+            runtime.emit(
+                events.EvaluationStarted(
+                    batches=_batches_per_snapshot(graph, selected),
+                    environment_naming_info=graph.naming_info,
+                    default_catalog=runtime.default_catalog,
+                )
             )
 
         dag: DAG[str] = DAG({u: set(graph.upstream.get(u, [])) & selected for u in unit_ids})
@@ -161,7 +164,7 @@ class LocalRunner(Runner):
                 context_factory=execution_context_factory(),
             )
         if has_work:
-            console.stop_evaluation_progress(success=not errors)
+            runtime.emit(events.EvaluationFinished(success=not errors))
         for error in errors:
             if isinstance(error.__cause__, CircuitBreakerError):
                 raise error.__cause__
@@ -171,10 +174,10 @@ class LocalRunner(Runner):
             for u in skipped
             if isinstance(graph.units[u], EvaluateSnapshot)
         }
-        console.log_skipped_models(skipped_names)
+        runtime.emit(events.ModelsSkipped(names=sorted(skipped_names)))
         for error in errors:
             logger.info(str(error), exc_info=error)
-        console.log_failed_models([_for_console(e, graph) for e in errors])
+        runtime.emit(events.ModelsFailed(failures=[_failure(e, graph) for e in errors]))
         return errors, skipped
 
 
@@ -192,24 +195,17 @@ def _plan_error(errors: t.List[NodeExecutionFailedError[str]], graph: WorkGraph)
 
 
 def _batches_per_snapshot(
-    graph: WorkGraph, unit_ids: t.Set[str], snapshots: t.Dict[t.Any, Snapshot]
-) -> t.Dict[Snapshot, t.List[Interval]]:
-    batches: t.Dict[Snapshot, t.List[Interval]] = {}
+    graph: WorkGraph, unit_ids: t.Set[str]
+) -> t.List[t.Tuple[SnapshotId, t.List[Interval]]]:
+    batches: t.Dict[SnapshotId, t.List[Interval]] = {}
     for unit_id in unit_ids:
         unit = graph.units[unit_id]
         if isinstance(unit, EvaluateSnapshot):
-            batches.setdefault(snapshots[unit.snapshot], []).extend(
-                b.interval for b in unit.batches
-            )
-    return {s: sorted(i) for s, i in batches.items()}
+            batches.setdefault(unit.snapshot, []).extend(b.interval for b in unit.batches)
+    return [(s, sorted(i)) for s, i in batches.items()]
 
 
-def _for_console(
-    error: NodeExecutionFailedError[str], graph: WorkGraph
-) -> NodeExecutionFailedError:
+def _failure(error: NodeExecutionFailedError[str], graph: WorkGraph) -> events.NodeFailure:
     """Reports failures by snapshot, the way the built-in scheduler does."""
     unit = graph.units[error.node]
-    node = getattr(unit, "snapshot", None) or error.node
-    converted: NodeExecutionFailedError = NodeExecutionFailedError(node)
-    converted.__cause__ = error.__cause__
-    return converted
+    return events.node_failure(getattr(unit, "snapshot", None) or error.node, error)

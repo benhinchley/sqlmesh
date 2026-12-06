@@ -15,8 +15,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from sqlmesh.core import constants as c
-from sqlmesh.core.console import Console, get_console
+from sqlmesh.core.console import Console, ConsoleObserver, get_console
 from sqlmesh.core.environment import Environment
+from sqlmesh.core.events import Event, Observer
 from sqlmesh.core.notification_target import NotificationTargetManager
 from sqlmesh.core.plan.definition import EvaluatablePlan
 from sqlmesh.core.runner.compile import SignalChecks
@@ -58,6 +59,8 @@ class Runtime:
     every runtime on the same state shares them; otherwise to leases in this process."""
     lease_ttl_s: float = 3600.0
     """Workers for the parts of SQLMesh that still run their own pool, such as audits."""
+    observer: t.Optional[Observer] = None
+    """Receives every progress event. Defaults to rendering them on `console`."""
 
     @classmethod
     def from_config(
@@ -69,6 +72,7 @@ class Runtime:
         cache_dir: t.Optional[Path] = None,
         concurrent_tasks: t.Optional[int] = None,
         console: t.Optional[Console] = None,
+        observer: t.Optional[Observer] = None,
     ) -> Runtime:
         """Builds engine adapters, state and the snapshot evaluator from config alone."""
         console = console or get_console()
@@ -111,6 +115,7 @@ class Runtime:
             default_catalog=default_catalogs.get(selected),
             console=console,
             concurrent_tasks=concurrent_tasks,
+            observer=observer,
         )
 
     @classmethod
@@ -123,6 +128,22 @@ class Runtime:
             notification_target_manager=context.notification_target_manager,
             concurrent_tasks=context.concurrent_tasks,
         )
+
+    def emit(self, event: Event) -> None:
+        assert self.observer is not None
+        self.observer(event)
+
+    def snapshot(self, snapshot_id: SnapshotId) -> Snapshot:
+        """One snapshot, from the plans and snapshots this runtime already loaded if possible."""
+        for plan in self._plans.values():
+            for snapshot in plan.new_snapshots:
+                if snapshot.snapshot_id == snapshot_id:
+                    return snapshot
+        with self._state_lock:
+            for loaded in self._snapshots.values():
+                if snapshot_id in loaded:
+                    return loaded[snapshot_id]
+            return self.state_sync.get_snapshots([snapshot_id])[snapshot_id]
 
     def close(self) -> None:
         self.snapshot_evaluator.close()
@@ -191,6 +212,8 @@ class Runtime:
         self._state_lock = threading.RLock()
         self._snapshots: t.Dict[t.FrozenSet[SnapshotId], t.Dict[SnapshotId, Snapshot]] = {}
         self._plans: t.Dict[str, EvaluatablePlan] = {}
+        if self.observer is None:
+            self.observer = ConsoleObserver(self.console, self.snapshot)
         if self.lease_store is None:
             from sqlmesh.core.state_sync.db.facade import EngineAdapterStateSync
 

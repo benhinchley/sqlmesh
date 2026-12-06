@@ -7,6 +7,7 @@ import logging
 import typing as t
 
 from sqlmesh.core import analytics
+from sqlmesh.core import events
 from sqlmesh.core.environment import execute_environment_statements
 from sqlmesh.core.execution_observation import action
 from sqlmesh.core.macros import RuntimeStage
@@ -98,7 +99,7 @@ def _execute(unit: WorkUnit, graph: WorkGraph, runtime: Runtime) -> UnitResult:
         if unit.intervals:
             state.add_snapshots_intervals(unit.intervals)
         if unit.message:
-            runtime.console.log_success(unit.message)
+            runtime.emit(events.Log(unit_id=unit.id, level="success", message=unit.message))
         return UnitResult(status="done")
 
     plan = runtime.get_plan(graph.origin.id) if graph.origin.kind == "plan" else None
@@ -201,7 +202,7 @@ def _execute_plan_unit(
         state.add_snapshots_intervals(unit.intervals)
 
     elif isinstance(unit, ClearRestatedIntervals):
-        _clear_restated_intervals(plan, snapshots, runtime)
+        _clear_restated_intervals(unit, plan, snapshots, runtime)
 
     elif isinstance(unit, UpdateEnvironmentRecord):
         state.promote(
@@ -242,10 +243,10 @@ def _update_physical_layer(
     graph: WorkGraph,
     runtime: Runtime,
 ) -> None:
-    console = runtime.console
     skip_message = "" if plan.restatements else "\nSKIP: No physical layer updates to perform"
+    skipped = events.Log(unit_id=unit.id, level="success", message=skip_message)
     if not unit.snapshots:
-        console.log_success(skip_message)
+        runtime.emit(skipped)
         return
 
     completion_status = None
@@ -257,31 +258,50 @@ def _update_physical_layer(
             allow_destructive_snapshots=graph.allow_destructive_models,
             allow_additive_snapshots=graph.allow_additive_models,
             deployability_index=graph.deployability_index,
-            on_start=lambda x: console.start_creation_progress(
-                x, plan.environment, runtime.default_catalog
+            on_start=lambda x: runtime.emit(
+                events.CreationStarted(
+                    unit_id=unit.id,
+                    snapshots=[s.table_info for s in x],
+                    environment_naming_info=plan.environment.naming_info,
+                    default_catalog=runtime.default_catalog,
+                )
             ),
-            on_complete=console.update_creation_progress,
+            on_complete=lambda s: runtime.emit(
+                events.TableCreated(unit_id=unit.id, snapshot=s.table_info)
+            ),
         )
         if completion_status.is_nothing_to_do:
-            console.log_success(skip_message)
+            runtime.emit(skipped)
             return
     except SnapshotCreationFailedError as ex:
-        console.stop_creation_progress(success=False)
+        runtime.emit(events.CreationFinished(unit_id=unit.id, success=False))
         progress_stopped = True
         for error in ex.errors:
             logger.info(str(error), exc_info=error)
-        console.log_skipped_models({s.name for s in ex.skipped})
-        console.log_failed_models(ex.errors)
+        runtime.emit(
+            events.ModelsSkipped(unit_id=unit.id, names=sorted({s.name for s in ex.skipped}))
+        )
+        runtime.emit(
+            events.ModelsFailed(
+                unit_id=unit.id, failures=[events.node_failure(e.node, e) for e in ex.errors]
+            )
+        )
         raise PlanError("Plan application failed.")
     finally:
         if not progress_stopped:
-            console.stop_creation_progress(
-                success=completion_status is not None and completion_status.is_success
+            runtime.emit(
+                events.CreationFinished(
+                    unit_id=unit.id,
+                    success=completion_status is not None and completion_status.is_success,
+                )
             )
 
 
 def _clear_restated_intervals(
-    plan: EvaluatablePlan, snapshots: t.Dict[SnapshotId, Snapshot], runtime: Runtime
+    unit: ClearRestatedIntervals,
+    plan: EvaluatablePlan,
+    snapshots: t.Dict[SnapshotId, Snapshot],
+    runtime: Runtime,
 ) -> None:
     """Clears intervals restated in prod from every other environment's snapshots.
 
@@ -320,10 +340,13 @@ def _clear_restated_intervals(
         state.remove_intervals(snapshot_intervals=filtered, remove_shared_versions=plan.is_prod)
 
     if deployed_env and deployed_during_restatement:
-        runtime.console.log_models_updated_during_restatement(
-            list(deployed_during_restatement.values()),
-            plan.environment.naming_info,
-            runtime.default_catalog,
+        runtime.emit(
+            events.ModelsUpdatedDuringRestatement(
+                unit_id=unit.id,
+                snapshots=list(deployed_during_restatement.values()),
+                environment_naming_info=plan.environment.naming_info,
+                default_catalog=runtime.default_catalog,
+            )
         )
         raise ConflictingPlanError(
             f"Another plan ({deployed_env.summary.plan_id}) deployed new versions of {len(deployed_during_restatement)} models in the target environment '{plan.environment.name}' while they were being restated by this plan.\n"
@@ -338,7 +361,6 @@ def _update_views(
     graph: WorkGraph,
     runtime: Runtime,
 ) -> None:
-    console = runtime.console
     evaluator = runtime.snapshot_evaluator
     # Demoted snapshots may belong to the previous environment record only.
     all_snapshots = {
@@ -357,8 +379,13 @@ def _update_views(
         )
 
     naming_info = plan.environment.naming_info
-    console.start_promotion_progress(
-        unit.promoted + unit.demoted, naming_info, runtime.default_catalog
+    runtime.emit(
+        events.PromotionStarted(
+            unit_id=unit.id,
+            snapshots=unit.promoted + unit.demoted,
+            environment_naming_info=naming_info,
+            default_catalog=runtime.default_catalog,
+        )
     )
     completed = False
     try:
@@ -371,7 +398,9 @@ def _update_views(
             table_mapping=table_mapping(naming_info),
             environment_naming_info=naming_info,
             deployability_index=graph.deployability_index,
-            on_complete=lambda s: console.update_promotion_progress(s, True),
+            on_complete=lambda s: runtime.emit(
+                events.ViewUpdated(unit_id=unit.id, snapshot=s.table_info, promoted=True)
+            ),
         )
         if unit.demoted_naming_info:
             evaluator.demote(
@@ -379,11 +408,13 @@ def _update_views(
                 unit.demoted_naming_info,
                 table_mapping=table_mapping(unit.demoted_naming_info),
                 deployability_index=graph.deployability_index,
-                on_complete=lambda s: console.update_promotion_progress(s, False),
+                on_complete=lambda s: runtime.emit(
+                    events.ViewUpdated(unit_id=unit.id, snapshot=s.table_info, promoted=False)
+                ),
             )
         completed = True
     finally:
-        console.stop_promotion_progress(success=completed)
+        runtime.emit(events.PromotionFinished(unit_id=unit.id, success=completed))
 
 
 def _evaluate(
@@ -462,7 +493,7 @@ def _run_batch(
     graph: WorkGraph,
     runtime: Runtime,
 ) -> None:
-    runtime.console.start_snapshot_evaluation_progress(snapshot)
+    runtime.emit(events.BatchStarted(unit_id=unit.id, snapshot=snapshot.snapshot_id))
     started_ts = now_timestamp()
     audit_results: t.List[AuditResult] = []
     duration_ms: t.Optional[int] = None
@@ -480,17 +511,26 @@ def _run_batch(
         duration_ms = now_timestamp() - started_ts
     finally:
         failed_audits = sum(1 for r in audit_results if r.count)
-        runtime.console.update_snapshot_evaluation_progress(
-            snapshot,
-            batch.interval,
-            batch.index,
-            duration_ms,
-            len(audit_results) - failed_audits,
-            failed_audits,
-            execution_stats=runtime.snapshot_evaluator.execution_tracker.get_execution_stats(
-                SnapshotIdBatch(snapshot_id=snapshot.snapshot_id, batch_id=batch.index)
-            ),
-            auto_restatement_triggers=unit.auto_restatement_triggers or None,
+        stats = runtime.snapshot_evaluator.execution_tracker.get_execution_stats(
+            SnapshotIdBatch(snapshot_id=snapshot.snapshot_id, batch_id=batch.index)
+        )
+        runtime.emit(
+            events.BatchFinished(
+                unit_id=unit.id,
+                snapshot=snapshot.snapshot_id,
+                interval=batch.interval,
+                batch_index=batch.index,
+                duration_ms=duration_ms,
+                audits_passed=len(audit_results) - failed_audits,
+                audits_failed=failed_audits,
+                stats=events.ExecutionStats(
+                    rows_processed=stats.total_rows_processed,
+                    bytes_processed=stats.total_bytes_processed,
+                )
+                if stats
+                else None,
+                auto_restatement_triggers=unit.auto_restatement_triggers or None,
+            )
         )
 
 

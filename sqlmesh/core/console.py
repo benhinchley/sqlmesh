@@ -38,8 +38,10 @@ from sqlmesh.core.snapshot import (
     Snapshot,
     SnapshotChangeCategory,
     SnapshotId,
+    SnapshotIdBatch,
     SnapshotInfoLike,
 )
+from sqlmesh.core import events
 from sqlmesh.core.snapshot.definition import Interval, Intervals, SnapshotTableInfo
 from sqlmesh.core.snapshot.execution_tracker import QueryExecutionStats
 from sqlmesh.core.test import ModelTest
@@ -4140,6 +4142,104 @@ class DebuggerTerminalConsole(TerminalConsole):
         _, _, key_column_names = table_diff.key_columns
         keys = ", ".join(key_column_names)
         self._write(f"Join On: {keys}")
+
+
+class ConsoleObserver:
+    """Renders the typed event stream on a `Console`, producing the same output as calling it.
+
+    Evaluation progress shows details of each model, so events that reference a snapshot
+    by ID are resolved to the full snapshot with `snapshot`. A client renders a remote
+    stream by resolving IDs against the plan or state it already has.
+    """
+
+    def __init__(self, console: Console, snapshot: t.Callable[[SnapshotId], Snapshot]):
+        self.console = console
+        self._resolve = snapshot
+        self._snapshots: t.Dict[SnapshotId, Snapshot] = {}
+
+    def _snapshot(self, snapshot_id: SnapshotId) -> Snapshot:
+        if snapshot_id not in self._snapshots:
+            self._snapshots[snapshot_id] = self._resolve(snapshot_id)
+        return self._snapshots[snapshot_id]
+
+    def __call__(self, event: events.Event) -> None:
+        console = self.console
+        if isinstance(event, events.EvaluationStarted):
+            console.start_evaluation_progress(
+                {self._snapshot(s): intervals for s, intervals in event.batches},
+                event.environment_naming_info,
+                event.default_catalog,
+                audit_only=event.audit_only,
+            )
+        elif isinstance(event, events.BatchStarted):
+            console.start_snapshot_evaluation_progress(
+                self._snapshot(event.snapshot), audit_only=event.audit_only
+            )
+        elif isinstance(event, events.BatchFinished):
+            stats = None
+            if event.stats:
+                stats = QueryExecutionStats(
+                    snapshot_id_batch=SnapshotIdBatch(
+                        snapshot_id=event.snapshot, batch_id=event.batch_index
+                    ),
+                    total_rows_processed=event.stats.rows_processed,
+                    total_bytes_processed=event.stats.bytes_processed,
+                )
+            console.update_snapshot_evaluation_progress(
+                self._snapshot(event.snapshot),
+                event.interval,
+                event.batch_index,
+                event.duration_ms,
+                event.audits_passed,
+                event.audits_failed,
+                audit_only=event.audit_only,
+                execution_stats=stats,
+                auto_restatement_triggers=event.auto_restatement_triggers,
+            )
+        elif isinstance(event, events.EvaluationFinished):
+            console.stop_evaluation_progress(success=event.success)
+        elif isinstance(event, events.CreationStarted):
+            console.start_creation_progress(
+                t.cast(t.List[Snapshot], event.snapshots),
+                event.environment_naming_info,
+                event.default_catalog,
+            )
+        elif isinstance(event, events.TableCreated):
+            console.update_creation_progress(event.snapshot)
+        elif isinstance(event, events.CreationFinished):
+            console.stop_creation_progress(success=event.success)
+        elif isinstance(event, events.PromotionStarted):
+            console.start_promotion_progress(
+                event.snapshots, event.environment_naming_info, event.default_catalog
+            )
+        elif isinstance(event, events.ViewUpdated):
+            console.update_promotion_progress(event.snapshot, event.promoted)
+        elif isinstance(event, events.PromotionFinished):
+            console.stop_promotion_progress(success=event.success)
+        elif isinstance(event, events.ModelsSkipped):
+            console.log_skipped_models(set(event.names))
+        elif isinstance(event, events.ModelsFailed):
+            console.log_failed_models([_node_error(f) for f in event.failures])
+        elif isinstance(event, events.ModelsUpdatedDuringRestatement):
+            console.log_models_updated_during_restatement(
+                event.snapshots, event.environment_naming_info, event.default_catalog
+            )
+        elif isinstance(event, events.Log):
+            if event.level == "success":
+                console.log_success(event.message)
+            elif event.level == "warning":
+                console.log_warning(event.message)
+            else:
+                console.log_error(event.message)
+
+
+def _node_error(failure: events.NodeFailure) -> NodeExecutionFailedError:
+    """Rebuilds the error the console formats; from a remote stream, with the same type name."""
+    error: NodeExecutionFailedError = NodeExecutionFailedError(failure.node)
+    error.__cause__ = failure.exception or type(failure.error_type, (Exception,), {})(
+        failure.message
+    )
+    return error
 
 
 _CONSOLE: Console = NoopConsole()

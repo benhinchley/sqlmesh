@@ -1,13 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
 import typing as t
 from importlib import metadata
+from unittest import mock
 
 import pytest
 from pydantic import Field
 
 from sqlmesh.core.config import RunnerConfig
+from sqlmesh.core.console import Console, ConsoleObserver
 from sqlmesh.core.context import Context
+from sqlmesh.core.events import (
+    BatchFinished,
+    BatchStarted,
+    EvaluationFinished,
+    EvaluationStarted,
+    Event,
+    parse_event,
+)
 from sqlmesh.core.runner import LocalRunner, Runner, RunRequest, Runtime, WorkGraph, compile_run
+from sqlmesh.core.snapshot import Snapshot
 from sqlmesh.core.runner.units import EvaluateSnapshot
 from sqlmesh.utils import CompletionStatus
 from sqlmesh.utils.date import to_timestamp
@@ -104,6 +115,39 @@ def test_plan_error_names_the_failed_unit_and_its_cause(init_and_plan_context: t
         context.apply(plan)
     assert "evaluate_snapshot" in str(error.value)
     assert isinstance(error.value.__cause__, RuntimeError)
+
+
+def test_events_render_the_same_after_a_round_trip(init_and_plan_context: t.Callable):
+    context = _fixed_date_context(init_and_plan_context)
+    emitted: t.List[Event] = []
+    runtime = Runtime.from_context(context)
+    runtime.observer = emitted.append
+
+    status = LocalRunner(runtime).run(RunRequest(environment="prod", **RUN))
+    assert status == CompletionStatus.SUCCESS
+
+    # A client renders a stream it received as JSON, as from a server, the way the runner's
+    # own process renders the original events.
+    received = [parse_event(e.json()) for e in emitted]
+    assert received == emitted
+    assert {type(e) for e in emitted} >= {
+        EvaluationStarted,
+        BatchStarted,
+        BatchFinished,
+        EvaluationFinished,
+    }
+
+    local, remote = mock.create_autospec(Console), mock.create_autospec(Console)
+    for console, stream in ((local, emitted), (remote, received)):
+        observer = ConsoleObserver(console, runtime.snapshot)
+        for event in stream:
+            observer(event)
+    assert remote.mock_calls == local.mock_calls
+    batches = local.start_evaluation_progress.call_args.args[0]
+    assert all(isinstance(s, Snapshot) for s in batches)
+    assert local.update_snapshot_evaluation_progress.call_count == sum(
+        len(i) for i in batches.values()
+    )
 
 
 def test_units_are_preempted_when_a_plan_lands(init_and_plan_context: t.Callable):
