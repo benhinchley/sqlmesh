@@ -2,19 +2,24 @@
 """Jobs: one per mutating request, holding its status, its events and each unit's result.
 
 Layer 3. A job records every event its runner emits, so a client can follow it as it runs,
-detach and read it again from an event index, and see what each unit did.
+detach and read it again from an event index, and see what each unit did. The job's own
+lifecycle is in the same stream, so its status is a projection of its events. With a
+`JobStore`, a job writes each event as it records it, so it outlives the process.
 """
 
 from __future__ import annotations
 
+import logging
 import threading
 import typing as t
 import uuid
 
 from sqlmesh.core import events
 from sqlmesh.core.snapshot.definition import Interval, SnapshotId
-from sqlmesh.utils.date import now_timestamp
+from sqlmesh.utils.errors import SQLMeshError
 from sqlmesh.utils.pydantic import PydanticModel
+
+logger = logging.getLogger(__name__)
 
 JobKind = t.Literal["plan", "run", "janitor", "tests"]
 JobStatus = t.Literal["queued", "running", "succeeded", "failed", "cancelled"]
@@ -54,14 +59,70 @@ class JobInfo(PydanticModel):
     result: t.Optional[t.Dict[str, t.Any]] = None
     created_ts: int
     finished_ts: t.Optional[int] = None
+    cancel_requested: bool = False
 
     @property
     def done(self) -> bool:
         return self.status in ("succeeded", "failed", "cancelled")
 
+    @classmethod
+    def submitted(cls, event: events.JobSubmitted) -> JobInfo:
+        return cls(
+            id=event.job_id,
+            kind=t.cast(JobKind, event.job_kind),
+            environment=event.environment,
+            plan_id=event.plan_id,
+            identity=event.identity,
+            created_ts=event.ts,
+        )
+
+    def apply(self, event: events.Event) -> JobInfo:
+        """This job's info after `event`; unchanged for events outside its lifecycle."""
+        if isinstance(event, events.JobStarted):
+            return self.copy(update={"status": "running"})
+        if isinstance(event, events.JobCancelRequested):
+            return self.copy(update={"cancel_requested": True})
+        if isinstance(event, events.JobFinished):
+            return self.copy(
+                update={
+                    "status": event.status,
+                    "error": event.error,
+                    "error_type": event.error_type,
+                    "result": event.result,
+                    "finished_ts": event.ts,
+                }
+            )
+        return self
+
+
+class ServerRestarted(SQLMeshError):
+    """The server stopped while the job was queued or running."""
+
+
+class JobStore(t.Protocol):
+    """Where jobs are kept across restarts; `sqlmesh.core.state_sync.db.jobs.JobState`.
+
+    The events are the record. `info`, passed with each lifecycle event, is the job's info
+    after it; the store keeps it as a projection, written in the same transaction."""
+
+    def append(
+        self, job_id: str, index: int, event: events.Event, info: t.Optional[JobInfo]
+    ) -> None: ...
+
+    def load(self, job_id: str) -> t.Optional[t.List[events.Event]]: ...
+
+    def unfinished(self) -> t.List[str]: ...
+
 
 class Job:
-    """A job in memory. The service owns its lifetime; transports read it."""
+    """A job: the events it recorded, and what they add up to so far.
+
+    Its lifecycle is events too (`JobSubmitted`, `JobStarted`, `JobCancelRequested`,
+    `JobFinished`), so `info` and `units` are folds over `events`, and a job read back from
+    a store is the same as the one that wrote it. The service owns its lifetime.
+    """
+
+    info: JobInfo
 
     def __init__(
         self,
@@ -69,21 +130,38 @@ class Job:
         identity: str,
         environment: t.Optional[str] = None,
         plan_id: t.Optional[str] = None,
+        store: t.Optional[JobStore] = None,
     ):
-        self.info = JobInfo(
-            id=uuid.uuid4().hex,
-            kind=kind,
-            environment=environment,
-            plan_id=plan_id,
-            identity=identity,
-            created_ts=now_timestamp(),
+        self._init(store)
+        self.record(
+            events.JobSubmitted(
+                job_id=uuid.uuid4().hex,
+                job_kind=kind,
+                identity=identity,
+                environment=environment,
+                plan_id=plan_id,
+            )
         )
+
+    @classmethod
+    def restore(cls, recorded: t.List[events.Event], store: t.Optional[JobStore] = None) -> Job:
+        """The job whose stream is `recorded`. With `store`, later events are stored."""
+        job = cls.__new__(cls)
+        job._init(store)
+        for event in recorded:
+            job._apply(event)
+        if job.info.cancel_requested:
+            job._cancel.set()
+        return job
+
+    def _init(self, store: t.Optional[JobStore]) -> None:
         self.events: t.List[events.Event] = []
         self.units: t.Dict[str, UnitRecord] = {}
         self.exception: t.Optional[BaseException] = None
         """The error that failed the job, for callers in the same process."""
         self._cancel = threading.Event()
         self._changed = threading.Condition()
+        self._store = store
 
     @property
     def id(self) -> str:
@@ -93,38 +171,60 @@ class Job:
         return self._cancel.is_set()
 
     def cancel(self) -> None:
-        self._cancel.set()
+        with self._changed:
+            if self._cancel.is_set() or self.info.done:
+                return
+            self._cancel.set()
+        self.record(events.JobCancelRequested())
 
     def record(self, event: events.Event) -> None:
         with self._changed:
-            self.events.append(event)
-            self._track_unit(event)
+            index = len(self.events)
+            self._apply(event)
+            if self._store:
+                # Under the lock, so stored events and projections land in stream order. A
+                # store that fails costs the job its record after a restart, not its run.
+                lifecycle = isinstance(event, events.JOB_LIFECYCLE)
+                try:
+                    self._store.append(self.id, index, event, self.info if lifecycle else None)
+                except Exception:
+                    logger.warning(
+                        "Could not store event %s of job %s", index, self.id, exc_info=True
+                    )
             self._changed.notify_all()
 
     def start(self) -> None:
-        with self._changed:
-            self.info.status = "running"
-            self._changed.notify_all()
+        self.record(events.JobStarted())
 
     def finish(
         self,
         error: t.Optional[BaseException] = None,
         result: t.Optional[t.Dict[str, t.Any]] = None,
     ) -> None:
-        with self._changed:
-            if error is None:
-                self.info.status = "succeeded"
-            elif self._cancel.is_set():
-                self.info.status = "cancelled"
-            else:
-                self.info.status = "failed"
-            if error is not None:
-                self.exception = error
-                self.info.error = str(error)
-                self.info.error_type = type(error).__name__
-            self.info.result = result
-            self.info.finished_ts = now_timestamp()
-            self._changed.notify_all()
+        if error is None:
+            status = "succeeded"
+        elif self._cancel.is_set():
+            status = "cancelled"
+        else:
+            status = "failed"
+        self.exception = error
+        self.record(
+            events.JobFinished(
+                status=status,
+                error=str(error) if error is not None else None,
+                error_type=type(error).__name__ if error is not None else None,
+                result=result,
+            )
+        )
+
+    def _apply(self, event: events.Event) -> None:
+        self.events.append(event)
+        if isinstance(event, events.JobSubmitted):
+            self.info = JobInfo.submitted(event)
+        elif isinstance(event, events.JOB_LIFECYCLE):
+            self.info = self.info.apply(event)
+        else:
+            self._track_unit(event)
 
     def wait(self, after: int, timeout: t.Optional[float] = None) -> t.List[events.Event]:
         """Events from index `after` on, waiting up to `timeout` seconds for one if there are

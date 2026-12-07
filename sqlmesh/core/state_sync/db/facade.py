@@ -61,6 +61,7 @@ from sqlmesh.core.state_sync.common import (
 from sqlmesh.core.state_sync.db.interval import IntervalState
 from sqlmesh.core.state_sync.db.lease import LeaseState
 from sqlmesh.core.state_sync.db.change_events import ChangeEvent, ChangeEventState
+from sqlmesh.core.state_sync.db.jobs import JobState
 from sqlmesh.core.state_sync.db.plan import PlanState
 from sqlmesh.core.state_sync.db.environment import EnvironmentState
 from sqlmesh.core.state_sync.db.snapshot import SnapshotState
@@ -102,6 +103,7 @@ class EngineAdapterStateSync(StateSync):
         self.lease_state = LeaseState(engine_adapter, schema=schema)
         self.plan_state = PlanState(engine_adapter, schema=schema)
         self.change_event_state = ChangeEventState(engine_adapter, schema=schema)
+        self.job_state = JobState(engine_adapter, schema=schema)
         self.migrator = StateMigrator(
             engine_adapter,
             version_state=self.version_state,
@@ -379,6 +381,8 @@ class EngineAdapterStateSync(StateSync):
             self.plan_state.plans_table,
             self.change_event_state.events_table,
             self.change_event_state.seq_table,
+            self.job_state.jobs_table,
+            self.job_state.events_table,
             self.version_state.versions_table,
         ):
             self.engine_adapter.drop_table(table)

@@ -165,6 +165,39 @@ class UnitFinished(Event, frozen=True):
     duration_ms: int
 
 
+class JobSubmitted(Event, frozen=True):
+    """A job was accepted. The first event of every job's stream."""
+
+    kind: t.Literal["job_submitted"] = "job_submitted"
+    job_id: str
+    job_kind: str
+    identity: str
+    environment: t.Optional[str] = None
+    plan_id: t.Optional[str] = None
+
+
+class JobStarted(Event, frozen=True):
+    kind: t.Literal["job_started"] = "job_started"
+
+
+class JobCancelRequested(Event, frozen=True):
+    kind: t.Literal["job_cancel_requested"] = "job_cancel_requested"
+
+
+class JobFinished(Event, frozen=True):
+    """The last event of every job's stream. `status` is succeeded, failed or cancelled."""
+
+    kind: t.Literal["job_finished"] = "job_finished"
+    status: str
+    error: t.Optional[str] = None
+    error_type: t.Optional[str] = None
+    result: t.Optional[t.Dict[str, t.Any]] = None
+
+
+JOB_LIFECYCLE = (JobSubmitted, JobStarted, JobCancelRequested, JobFinished)
+"""Events that change a job's `JobInfo`, which is a fold over them."""
+
+
 class Log(Event, frozen=True):
     kind: t.Literal["log"] = "log"
     level: t.Literal["success", "warning", "error"]
@@ -188,6 +221,10 @@ AnyEvent = t.Annotated[
         ModelsUpdatedDuringRestatement,
         UnitStarted,
         UnitFinished,
+        JobSubmitted,
+        JobStarted,
+        JobCancelRequested,
+        JobFinished,
         Log,
     ],
     Field(discriminator="kind"),

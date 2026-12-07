@@ -380,6 +380,9 @@ class RemoteServerClient(ServerClient):
         it failed. A tripped circuit breaker cancels the job."""
         index = after
         cancelled = False
+        # The job's info is the fold of its lifecycle events; resuming past `JobSubmitted`
+        # leaves nothing to fold onto, so the server's projection is read at the end instead.
+        info: t.Optional[JobInfo] = None
         while True:
             try:
                 with self._http.stream(f"/v1/jobs/{job_id}/events", after=index) as response:
@@ -390,11 +393,16 @@ class RemoteServerClient(ServerClient):
                         if circuit_breaker and not cancelled and circuit_breaker():
                             self.cancel(job_id)
                             cancelled = True
-                        if kind == "end":
-                            return self._finished(JobInfo.parse_raw(data))
-                        observer(events.parse_event(data))
+                        event = events.parse_event(data)
+                        if isinstance(event, events.JobSubmitted):
+                            info = JobInfo.submitted(event)
+                        elif info is not None:
+                            info = info.apply(event)
+                        observer(event)
                         if event_id is not None:
                             index = event_id + 1
+                        if isinstance(event, events.JobFinished):
+                            return self._finished(info or self.job(job_id))
             except httpx.TransportError as ex:
                 logger.info("Lost the event stream of job %s, reconnecting", job_id, exc_info=ex)
                 time.sleep(RECONNECT_DELAY_S)

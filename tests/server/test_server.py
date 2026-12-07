@@ -180,6 +180,69 @@ def test_job_events_resume_and_units_report_results(
     assert all(b.duration_ms is not None for u in evaluated for b in u.batches)
 
 
+def test_jobs_outlive_a_server_restart(
+    tmp_path: Path, copy_to_temp_path: t.Callable, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sqlmesh.core import events
+    from sqlmesh.server.main import create_app
+
+    monkeypatch.setenv("TEST_CI_TOKEN", CI_TOKEN)
+    monkeypatch.setenv("TEST_DEV_TOKEN", DEV_TOKEN)
+    config = _server_config(tmp_path / "warehouse.duckdb")
+    project = copy_to_temp_path("examples/sushi")[0]
+
+    with _Server(create_app(config)) as url:
+        ci = _client_context(project, url, CI_TOKEN)
+        evaluatable = ci.plan("pr_8", no_prompts=True, skip_tests=True).to_evaluatable()
+        remote = RemoteServerClient(url, CI_TOKEN)
+        before: t.List[events.Event] = []
+        info = remote.apply(evaluatable, before.append)
+        units = remote.units(info.id)
+    assert info.status == "succeeded" and units and before
+
+    # A new server process on the same state answers for the job the old one ran.
+    with _Server(create_app(config)) as url:
+        remote = RemoteServerClient(url, CI_TOKEN)
+        assert remote.job(info.id) == info
+        assert remote.units(info.id) == units
+        rest: t.List[events.Event] = []
+        remote.follow(info.id, rest.append, after=3)
+        assert rest == before[3:]
+
+
+def test_a_job_cut_off_by_a_restart_is_failed(tmp_path: Path) -> None:
+    from sqlmesh.core import events
+    from sqlmesh.core.runner import Runtime
+    from sqlmesh.core.service.jobs import Job, JobInfo
+    from sqlmesh.server.main import create_service
+
+    config = _server_config(tmp_path / "warehouse.duckdb")
+    runtime = Runtime.from_config(config)
+    runtime.state_sync.migrate()
+    store = runtime.state_sync.job_state  # type: ignore
+
+    # What a server leaves behind when it stops mid-job: a running job and its first event.
+    job = Job("plan", "ci", environment="pr_9", store=store)
+    job.start()
+    job.record(events.Log(level="success", message="started"))
+
+    assert store.unfinished() == [job.id]
+
+    service = create_service(config, runtime=runtime)
+    restored = service.get_job(job.id)
+    assert restored and restored.info.status == "failed"
+    assert restored.info.error_type == "ServerRestarted" and restored.info.finished_ts
+
+    # The restart is one more event on the job's stream, and the projection follows it.
+    assert restored.events[:-1] == job.events
+    assert isinstance(restored.events[-1], events.JobFinished)
+    assert store.unfinished() == []
+    (projected,) = runtime.state_sync.engine_adapter.fetchone(  # type: ignore
+        "SELECT info FROM sqlmesh._jobs WHERE id = '" + job.id + "'"
+    )
+    assert JobInfo.parse_raw(projected) == restored.info
+
+
 def test_client_refuses_a_server_on_another_version(server_url: str, monkeypatch) -> None:
     import sqlmesh._version
 

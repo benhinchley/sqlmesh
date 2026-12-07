@@ -15,7 +15,7 @@ import typing as t
 from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
-from sqlmesh.core import catalog
+from sqlmesh.core import catalog, events
 from sqlmesh.core.config import Config
 from sqlmesh.core.service import warehouse
 from sqlmesh.core.plan.definition import EvaluatablePlan
@@ -212,8 +212,8 @@ def create_app(service: Service, meta: Meta, tests_config: t.Optional[Config] = 
     async def job_events(
         job_id: str, request: Request, after: int = 0, who: Identity = Depends(identity)
     ) -> StreamingResponse:
-        """Each event as an SSE message whose `id` is its index; a final `end` message carries
-        the job's status. Reconnect with `after` (or `Last-Event-ID`) to resume."""
+        """Each event as an SSE message whose `id` is its index, ending after the job's
+        `JobFinished`. Reconnect with `after` (or `Last-Event-ID`) to resume."""
         allowed("read", None, who)
         job = job_or_404(job_id)
         last_event_id = request.headers.get("last-event-id")
@@ -226,9 +226,8 @@ def create_app(service: Service, meta: Meta, tests_config: t.Optional[Config] = 
                 for event in batch:
                     yield f"id: {index}\nevent: event\ndata: {event.json()}\n\n"
                     index += 1
-                if not batch and job.info.done:
-                    yield f"event: end\ndata: {job.info.json()}\n\n"
-                    return
+                    if isinstance(event, events.JobFinished):
+                        return
                 if await request.is_disconnected():
                     return
 

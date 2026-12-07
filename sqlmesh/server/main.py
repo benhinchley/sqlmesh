@@ -50,8 +50,16 @@ def create_service(
     def janitor(runtime: Runtime, request: JanitorRequest) -> None:
         _janitor(runtime, config, request)
 
+    from sqlmesh.core.state_sync.db.facade import EngineAdapterStateSync
+
+    state_sync = runtime.state_sync
     return Service(
-        runtime, scheduler.create_runner, authorizer=authorizer, janitor=janitor, background=True
+        runtime,
+        scheduler.create_runner,
+        authorizer=authorizer,
+        janitor=janitor,
+        background=True,
+        job_store=state_sync.job_state if isinstance(state_sync, EngineAdapterStateSync) else None,
     )
 
 
