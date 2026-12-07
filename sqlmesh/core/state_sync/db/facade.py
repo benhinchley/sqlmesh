@@ -533,6 +533,7 @@ class EngineAdapterStateSync(StateSync):
         keep |= {job.plan_id for job in self.job_state.unfinished() if job.plan_id}
         self.plan_state.delete_plans(before_ts, keep)
         self.job_state.delete_finished(before_ts)
+        self.change_event_state.delete_before(before_ts)
 
     def refresh_snapshot_intervals(self, snapshots: t.Collection[Snapshot]) -> t.List[Snapshot]:
         return self.interval_state.refresh_snapshot_intervals(snapshots)

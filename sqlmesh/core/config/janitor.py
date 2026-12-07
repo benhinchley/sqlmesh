@@ -12,8 +12,9 @@ class JanitorConfig(BaseConfig):
     Args:
         warn_on_delete_failure: Whether to warn instead of erroring if the janitor fails to delete the expired environment schema / views.
         expired_snapshots_batch_size: Maximum number of expired snapshots to clean in a single batch.
-        history_ttl: How long the janitor keeps finished jobs and stored plans, such as
-            "in 1 week". A plan an environment points at, or an unfinished job applies, is kept.
+        history_ttl: How long the janitor keeps finished jobs, stored plans and change feed
+            events, such as "in 1 week". A plan an environment points at, or an unfinished job
+            applies, is kept.
     """
 
     warn_on_delete_failure: bool = False

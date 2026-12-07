@@ -294,6 +294,34 @@ def test_change_feed_over_http_resumes_from_a_cursor(
     assert list(remote.changes(after=middle)) == [c for c in changes if c.seq > middle]
 
 
+def test_change_feed_refuses_a_cursor_into_pruned_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sqlmesh.core.runner import Runtime
+    from sqlmesh.core.state_sync.db.change_events import ChangeFeedCursorExpired
+    from sqlmesh.server.main import create_app
+    from sqlmesh.utils.date import now_timestamp
+
+    monkeypatch.setenv("TEST_CI_TOKEN", CI_TOKEN)
+    monkeypatch.setenv("TEST_DEV_TOKEN", DEV_TOKEN)
+    config = _server_config(tmp_path / "warehouse.duckdb")
+    runtime = Runtime.from_config(config)
+    runtime.state_sync.migrate()
+    state = runtime.state_sync
+    for name in ("dev_a", "dev_b"):
+        state.invalidate_environment(name)
+
+    with _Server(create_app(config, runtime=runtime)) as url:
+        remote = RemoteServerClient(url, CI_TOKEN)
+        first, last = [c.seq for c in remote.changes()]
+        state.prune_history(now_timestamp() + 1)
+
+        # A consumer at the latest cursor carries on; one behind the pruning is told to resync.
+        assert list(remote.changes(after=last)) == []
+        with pytest.raises(ChangeFeedCursorExpired, match="pruned"):
+            list(remote.changes(after=first))
+
+
 def test_read_apis_serve_tables_freshness_catalog_and_lineage(
     server_url: str, copy_to_temp_path: t.Callable
 ) -> None:

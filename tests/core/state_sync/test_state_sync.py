@@ -4672,6 +4672,36 @@ def test_change_feed_records_a_plan_in_order_and_resumes_from_a_cursor(
     assert state.get_change_events(after=cursor - 1)[0] == changes[-1]
 
 
+def test_pruned_change_feed_expires_cursors_into_what_it_dropped(
+    state_sync: EngineAdapterStateSync,
+):
+    from sqlmesh.core.state_sync.db.change_events import ChangeFeedCursorExpired
+    from sqlmesh.utils.date import to_timestamp
+
+    feed = state_sync.change_event_state
+    for day in ("2024-01-01", "2024-01-02", "2024-01-03", "2024-01-04"):
+        with time_machine.travel(day):
+            state_sync.invalidate_environment(f"dev_{day[-1]}")
+    seqs = [c.seq for c in state_sync.get_change_events()]
+    assert len(seqs) == 4
+
+    # Dropping the first two days keeps the last two; seq does not restart.
+    state_sync.prune_history(to_timestamp("2024-01-03"))
+    assert [c.seq for c in state_sync.get_change_events()] == seqs[2:]
+    assert [c.seq for c in state_sync.get_change_events(after=seqs[1])] == seqs[2:]
+    with pytest.raises(ChangeFeedCursorExpired):
+        state_sync.get_change_events(after=seqs[0])
+
+    # With nothing kept, the latest cursor is still current, and the next change follows it.
+    state_sync.prune_history(to_timestamp("2024-01-05"))
+    assert state_sync.get_change_events() == []
+    assert state_sync.get_change_events(after=seqs[3]) == []
+    with pytest.raises(ChangeFeedCursorExpired):
+        state_sync.get_change_events(after=seqs[2])
+    feed.append("environment_invalidated", {}, environment="dev_5")
+    assert [c.seq for c in state_sync.get_change_events(after=seqs[3])] == [seqs[3] + 1]
+
+
 def test_change_event_is_rolled_back_with_its_write(state_sync: EngineAdapterStateSync, mocker):
     before = state_sync.get_change_events()
     mocker.patch.object(

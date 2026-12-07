@@ -34,6 +34,7 @@ from sqlmesh.server.models import (
     SnapshotIdsRequest,
     SnapshotsByNamesRequest,
 )
+from sqlmesh.core.state_sync.db.change_events import ChangeFeedCursorExpired
 from sqlmesh.utils.errors import SQLMeshError
 from sqlmesh.utils.pydantic import PydanticModel
 
@@ -72,6 +73,10 @@ def create_app(service: Service, meta: Meta, tests_config: t.Optional[Config] = 
     @app.exception_handler(PlanConflictError)
     async def _conflict_error(_: Request, e: PlanConflictError) -> JSONResponse:
         return _error(409, e)
+
+    @app.exception_handler(ChangeFeedCursorExpired)
+    async def _cursor_expired(_: Request, e: ChangeFeedCursorExpired) -> JSONResponse:
+        return _error(410, e)
 
     @app.exception_handler(_NotFound)
     async def _not_found(_: Request, e: _NotFound) -> JSONResponse:
@@ -309,10 +314,13 @@ def create_app(service: Service, meta: Meta, tests_config: t.Optional[Config] = 
         last_event_id = request.headers.get("last-event-id")
         cursor = int(last_event_id) if last_event_id else after
 
+        # Read before streaming, so an expired cursor is a 410 rather than a cut-off stream.
+        first = await asyncio.to_thread(state.get_change_events, cursor)
+
         async def stream() -> t.AsyncIterator[str]:
             position = cursor
+            batch = first
             while True:
-                batch = await asyncio.to_thread(state.get_change_events, position)
                 for change in batch:
                     yield f"id: {change.seq}\nevent: change\ndata: {change.json()}\n\n"
                     position = change.seq
@@ -322,6 +330,7 @@ def create_app(service: Service, meta: Meta, tests_config: t.Optional[Config] = 
                     if await request.is_disconnected():
                         return
                     await asyncio.sleep(CHANGE_POLL_S)
+                batch = await asyncio.to_thread(state.get_change_events, position)
 
         return StreamingResponse(stream(), media_type="text/event-stream")
 

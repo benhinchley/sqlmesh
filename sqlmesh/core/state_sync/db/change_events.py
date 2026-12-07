@@ -16,6 +16,7 @@ from sqlglot import exp
 from sqlmesh.core.engine_adapter import EngineAdapter
 from sqlmesh.core.state_sync.db.utils import fetchall, fetchone
 from sqlmesh.utils.date import now_timestamp
+from sqlmesh.utils.errors import SQLMeshError
 from sqlmesh.utils.migration import blob_text_type, index_text_type
 from sqlmesh.utils.pydantic import PydanticModel
 
@@ -31,6 +32,10 @@ ChangeKind = t.Literal[
     "snapshots_unpaused",
     "snapshots_expired",
 ]
+
+
+class ChangeFeedCursorExpired(SQLMeshError):
+    """The events after the cursor were pruned; the reader must resync from current state."""
 
 
 class ChangeEvent(PydanticModel):
@@ -92,6 +97,13 @@ class ChangeEventState:
         self.engine_adapter.update_table(self.seq_table, {"seq": seq}, where=exp.true())
 
     def read(self, after: int, limit: int = 1000) -> t.List[ChangeEvent]:
+        """Events after cursor `after`. A cursor of 0 reads from the oldest event still kept.
+
+        Raises:
+            ChangeFeedCursorExpired: when events right after a nonzero cursor were pruned.
+        """
+        if after > 0:
+            self._check_cursor(after)
         query = (
             exp.select(*self._columns_to_types)
             .from_(self.events_table)
@@ -110,6 +122,27 @@ class ChangeEventState:
             )
             for seq, kind, environment, plan_id, ts, data in fetchall(self.engine_adapter, query)
         ]
+
+    def delete_before(self, before_ts: int) -> None:
+        """Deletes events older than `before_ts`. `seq` keeps counting from where it was."""
+        self.engine_adapter.delete_from(
+            self.events_table, where=exp.column("ts") < exp.Literal.number(before_ts)
+        )
+
+    def _check_cursor(self, after: int) -> None:
+        row = fetchone(
+            self.engine_adapter, exp.select(exp.func("MIN", "seq")).from_(self.events_table)
+        )
+        oldest = row[0] if row else None
+        if oldest is None:
+            # Nothing kept: the next event will be the one after the current `seq`.
+            locked = fetchone(self.engine_adapter, exp.select("seq").from_(self.seq_table))
+            oldest = (int(locked[0]) if locked else 0) + 1
+        if after < int(oldest) - 1:
+            raise ChangeFeedCursorExpired(
+                f"Changes after cursor {after} were pruned; the oldest change kept is {oldest}. "
+                "Read current state and follow the feed from its latest cursor."
+            )
 
 
 def columns_to_types(dialect: str) -> t.Dict[str, exp.DataType]:

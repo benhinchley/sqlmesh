@@ -136,7 +136,7 @@ Configuration for the `sqlmesh janitor` command.
 |---------------------------------|----------------------------------------------------------------------------------------------------------------------------|:-------:|:--------:|
 | `warn_on_delete_failure`        | Whether to warn instead of erroring if the janitor fails to delete the expired environment schema / views (Default: False) | boolean | N        |
 | `expired_snapshots_batch_size`  | Maximum number of expired snapshots to clean in a single batch (Default: 200)                                              | int     | N        |
-| `history_ttl`                   | How long the janitor keeps finished server jobs and stored plans; plans an environment points at or an unfinished job applies are kept (Default: in 1 week) | string  | N        |
+| `history_ttl`                   | How long the janitor keeps finished server jobs, stored plans and change feed events; plans an environment points at or an unfinished job applies are kept (Default: in 1 week) | string  | N        |
 
 
 ## UI

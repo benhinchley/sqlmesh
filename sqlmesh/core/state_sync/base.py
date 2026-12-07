@@ -141,7 +141,9 @@ class StateReader(abc.ABC):
         raise NotImplementedError(f"{type(self).__name__} cannot read intervals by version.")
 
     def get_change_events(self, after: int = 0, limit: int = 1000) -> t.List[t.Any]:
-        """State changes after cursor `after`, oldest first, as `ChangeEvent`s."""
+        """State changes after cursor `after`, oldest first, as `ChangeEvent`s. A cursor of 0
+        reads from the oldest change still kept; a nonzero cursor whose next changes were
+        pruned raises `ChangeFeedCursorExpired`."""
         raise NotImplementedError(f"{type(self).__name__} keeps no change feed.")
 
     def pending_restatements_since(
@@ -557,8 +559,9 @@ class StateAdmin(abc.ABC):
 
     @abc.abstractmethod
     def prune_history(self, before_ts: int) -> None:
-        """Deletes finished jobs created before `before_ts`, and plans stored before it that no
-        environment points at and no unfinished job applies."""
+        """Deletes finished jobs created before `before_ts`, plans stored before it that no
+        environment points at and no unfinished job applies, and change feed events before it.
+        A change feed cursor into the pruned events then raises `ChangeFeedCursorExpired`."""
 
     @abc.abstractmethod
     def migrate(

@@ -27,7 +27,7 @@ from sqlmesh.core.service.transport import ServerClient
 from sqlmesh.core.snapshot import Snapshot, SnapshotId, SnapshotIdAndVersion, SnapshotIdLike
 from sqlmesh.core.snapshot.definition import SnapshotIntervals, SnapshotNameVersion
 from sqlmesh.core.state_sync.base import StateReader, Versions
-from sqlmesh.core.state_sync.db.change_events import ChangeEvent
+from sqlmesh.core.state_sync.db.change_events import ChangeEvent, ChangeFeedCursorExpired
 from sqlmesh.server import API_VERSION
 from sqlmesh.server.models import Meta
 from sqlmesh.utils import CorrelationId, major_minor
@@ -95,6 +95,7 @@ def _error(error_type: str, message: str, status_code: t.Optional[int] = None) -
         "ConflictingPlanError": ConflictingPlanError,
         "PlanConflictError": ConflictingPlanError,
         "CircuitBreakerError": CircuitBreakerError,
+        "ChangeFeedCursorExpired": ChangeFeedCursorExpired,
     }
     if error_type in known:
         return known[error_type](message)
