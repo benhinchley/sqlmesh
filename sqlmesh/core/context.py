@@ -110,7 +110,11 @@ from sqlmesh.core.state_sync import (
     StateSync,
     Versions,
 )
-from sqlmesh.core.janitor import cleanup_expired_views, delete_expired_snapshots
+from sqlmesh.core.janitor import (
+    cleanup_expired_views,
+    delete_expired_snapshots,
+    prune_history,
+)
 from sqlmesh.core.table_diff import TableDiff
 from sqlmesh.core.test import (
     ModelTextTestResult,
@@ -2924,6 +2928,12 @@ class GenericContext(BaseContext, t.Generic[C]):
                 )
             )
             self.state_sync.compact_intervals()
+            prune_history(
+                self.state_sync,
+                self.config.janitor.history_ttl,
+                current_ts=current_ts,
+                ignore_ttl=ignore_ttl,
+            )
 
         if failures:
             failure_string = "\n  - ".join(failures)

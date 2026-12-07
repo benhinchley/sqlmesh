@@ -522,6 +522,18 @@ class EngineAdapterStateSync(StateSync):
     def compact_intervals(self) -> None:
         self.interval_state.compact_intervals()
 
+    @transactional()
+    def prune_history(self, before_ts: int) -> None:
+        keep = {
+            plan_id
+            for env in self.get_environments_summary()
+            for plan_id in (env.plan_id, env.previous_plan_id)
+            if plan_id
+        }
+        keep |= {job.plan_id for job in self.job_state.unfinished() if job.plan_id}
+        self.plan_state.delete_plans(before_ts, keep)
+        self.job_state.delete_finished(before_ts)
+
     def refresh_snapshot_intervals(self, snapshots: t.Collection[Snapshot]) -> t.List[Snapshot]:
         return self.interval_state.refresh_snapshot_intervals(snapshots)
 

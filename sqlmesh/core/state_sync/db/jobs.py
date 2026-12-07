@@ -74,15 +74,37 @@ class JobState:
         )
         return [events.parse_event(r[0]) for r in rows] or None
 
-    def unfinished(self) -> t.List[str]:
-        """IDs of jobs whose projection is queued or running."""
+    def unfinished(self) -> t.List[JobInfo]:
+        """The projected info of jobs that are queued or running."""
+        from sqlmesh.core.service.jobs import JobInfo
+
+        rows = fetchall(
+            self.engine_adapter,
+            exp.select("info")
+            .from_(self.jobs_table)
+            .where(exp.column("status").isin("queued", "running")),
+        )
+        return [JobInfo.parse_raw(r[0]) for r in rows]
+
+    def delete_finished(self, before_ts: int, batch_size: int = 1000) -> None:
+        """Deletes the events and projection of finished jobs created before `before_ts`."""
         rows = fetchall(
             self.engine_adapter,
             exp.select("id")
             .from_(self.jobs_table)
-            .where(exp.column("status").isin("queued", "running")),
+            .where(
+                exp.column("status")
+                .isin("succeeded", "failed", "cancelled")
+                .and_(exp.column("created_ts") < exp.Literal.number(before_ts))
+            ),
         )
-        return [r[0] for r in rows]
+        ids = [r[0] for r in rows]
+        for i in range(0, len(ids), batch_size):
+            batch = ids[i : i + batch_size]
+            self.engine_adapter.delete_from(
+                self.events_table, where=exp.column("job_id").isin(*batch)
+            )
+            self.engine_adapter.delete_from(self.jobs_table, where=exp.column("id").isin(*batch))
 
 
 def _id_is(job_id: str) -> exp.Condition:

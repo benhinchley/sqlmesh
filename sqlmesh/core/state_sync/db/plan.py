@@ -52,5 +52,12 @@ class PlanState:
         )
         return EvaluatablePlan.parse_raw(row[0]) if row else None
 
+    def delete_plans(self, before_ts: int, keep: t.Collection[str]) -> None:
+        """Deletes plans stored before `before_ts`, except those in `keep`."""
+        where: exp.Condition = exp.column("created_ts") < exp.Literal.number(before_ts)
+        if keep:
+            where = where.and_(exp.column("plan_id").isin(*keep).not_())
+        self.engine_adapter.delete_from(self.plans_table, where=where)
+
     def _filter(self, plan_id: str) -> exp.Expression:
         return exp.column("plan_id").eq(exp.Literal.string(plan_id))

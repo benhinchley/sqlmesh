@@ -75,8 +75,8 @@ class Service:
         self._pool = ThreadPoolExecutor(max_workers=max_concurrent_jobs) if background else None
         self.job_store = job_store
         if job_store:
-            for job_id in job_store.unfinished():
-                recorded = job_store.load(job_id)
+            for info in job_store.unfinished():
+                recorded = job_store.load(info.id)
                 if recorded:
                     Job.restore(recorded, job_store).finish(
                         error=ServerRestarted("The server stopped before this job finished.")

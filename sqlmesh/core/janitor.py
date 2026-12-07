@@ -119,6 +119,19 @@ def cleanup_expired_views(
     return failures
 
 
+def prune_history(
+    state_sync: StateSync, history_ttl: str, *, current_ts: int, ignore_ttl: bool = False
+) -> None:
+    """Deletes finished jobs and unreferenced plans older than `history_ttl`, or all of them
+    with `ignore_ttl`."""
+    from sqlmesh.utils.date import to_datetime, to_timestamp
+
+    # Measured from the epoch: `to_timestamp` rounds to midnight, which would shorten the TTL
+    # by the time of day.
+    ttl_ms = to_timestamp(history_ttl, relative_base=to_datetime(0))
+    state_sync.prune_history(current_ts if ignore_ttl else current_ts - ttl_ms)
+
+
 def delete_expired_snapshots(
     state_sync: StateSync,
     snapshot_evaluator: SnapshotEvaluator,

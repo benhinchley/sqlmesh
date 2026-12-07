@@ -556,6 +556,11 @@ class StateAdmin(abc.ABC):
         """
 
     @abc.abstractmethod
+    def prune_history(self, before_ts: int) -> None:
+        """Deletes finished jobs created before `before_ts`, and plans stored before it that no
+        environment points at and no unfinished job applies."""
+
+    @abc.abstractmethod
     def migrate(
         self,
         skip_backup: bool = False,

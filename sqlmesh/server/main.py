@@ -7,7 +7,7 @@ import logging
 import typing as t
 
 from sqlmesh.core.config import Config
-from sqlmesh.core.janitor import cleanup_expired_views, delete_expired_snapshots
+from sqlmesh.core.janitor import cleanup_expired_views, delete_expired_snapshots, prune_history
 from sqlmesh.core.runner import Runtime
 from sqlmesh.core.service.auth import AllowAll, Authorizer
 from sqlmesh.core.service.warehouse import is_remote_test_connection
@@ -123,6 +123,9 @@ def _janitor(runtime: Runtime, config: Config, request: JanitorRequest) -> None:
             )
         )
         state.compact_intervals()
+        prune_history(
+            state, config.janitor.history_ttl, current_ts=current_ts, ignore_ttl=request.ignore_ttl
+        )
 
     if failures:
         summary = "Janitor completed with failures:\n  " + "\n  - ".join(failures)

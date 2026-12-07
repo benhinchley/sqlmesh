@@ -214,6 +214,8 @@ def test_a_job_cut_off_by_a_restart_is_failed(tmp_path: Path) -> None:
     from sqlmesh.core import events
     from sqlmesh.core.runner import Runtime
     from sqlmesh.core.service.jobs import Job, JobInfo
+    from sqlmesh.core.service.auth import Identity
+    from sqlmesh.core.service.service import JanitorRequest
     from sqlmesh.server.main import create_service
 
     config = _server_config(tmp_path / "warehouse.duckdb")
@@ -226,7 +228,7 @@ def test_a_job_cut_off_by_a_restart_is_failed(tmp_path: Path) -> None:
     job.start()
     job.record(events.Log(level="success", message="started"))
 
-    assert store.unfinished() == [job.id]
+    assert [j.id for j in store.unfinished()] == [job.id]
 
     service = create_service(config, runtime=runtime)
     restored = service.get_job(job.id)
@@ -241,6 +243,13 @@ def test_a_job_cut_off_by_a_restart_is_failed(tmp_path: Path) -> None:
         "SELECT info FROM sqlmesh._jobs WHERE id = '" + job.id + "'"
     )
     assert JobInfo.parse_raw(projected) == restored.info
+
+    # The server's janitor prunes it once it is past the history TTL; ignoring the TTL here.
+    janitor = service.submit_janitor(JanitorRequest(ignore_ttl=True), Identity(name="ci"))
+    while not janitor.info.done:
+        time.sleep(0.05)
+    assert janitor.info.status == "succeeded"
+    assert service.get_job(job.id) is None
 
 
 def test_client_refuses_a_server_on_another_version(server_url: str, monkeypatch) -> None:

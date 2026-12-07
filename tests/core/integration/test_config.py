@@ -517,6 +517,9 @@ def test_before_all_after_all_execution_order(tmp_path: Path, mocker: MockerFixt
             "_intervals",
             "_auto_restatements",
             "_environment_statements",
+            "_plans",
+            "_jobs",
+            "_job_events",
         ]
 
         # to ignore the state queries

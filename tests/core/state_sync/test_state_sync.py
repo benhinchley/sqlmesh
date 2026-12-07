@@ -4593,6 +4593,54 @@ def test_put_and_get_plan(state_sync: EngineAdapterStateSync, snapshots: t.List[
     assert state_sync.get_plan("plan_b") is None
 
 
+def test_janitor_prunes_finished_jobs_and_plans_nothing_points_at(
+    init_and_plan_context: t.Callable,
+):
+    from sqlmesh.core import events
+    from sqlmesh.core.service.jobs import Job
+    from sqlmesh.utils.date import now_timestamp, to_datetime
+
+    context, plan = init_and_plan_context("examples/sushi")
+    context.apply(plan)
+    state = context.state_sync.state_sync
+    jobs = state.job_state
+    evaluatable = plan.to_evaluatable()
+
+    def stored_plan(plan_id: str) -> None:
+        env = evaluatable.environment.copy(update={"plan_id": plan_id})
+        state.put_plan(evaluatable.copy(update={"environment": env}))
+
+    # A week and a day ago: a plan nothing points at, one an unfinished job still applies,
+    # and the jobs themselves. Prod points at the plan it was deployed with.
+    stored_plan("orphan")
+    stored_plan("in_flight")
+    finished = Job("plan", "ci", environment="dev", plan_id="orphan", store=jobs)
+    finished.start()
+    finished.record(events.Log(level="success", message="done"))
+    finished.finish()
+    unfinished = Job("plan", "ci", environment="dev", plan_id="in_flight", store=jobs)
+    unfinished.start()
+
+    with time_machine.travel(to_datetime(now_timestamp() + 8 * 24 * 3600 * 1000)):
+        stored_plan("recent")
+        recent = Job("run", "ci", environment="prod", store=jobs)
+        recent.start()
+        recent.finish()
+        context.run_janitor(ignore_ttl=False)
+
+        assert state.get_plan("orphan") is None
+        assert jobs.load(finished.id) is None
+        assert state.get_plan(plan.plan_id)
+        assert state.get_plan("in_flight") and state.get_plan("recent")
+        assert jobs.load(unfinished.id) and jobs.load(recent.id)
+        assert [j.id for j in jobs.unfinished()] == [unfinished.id]
+
+        # Ignoring the TTL prunes every finished job and every plan nothing points at.
+        context.run_janitor(ignore_ttl=True)
+        assert state.get_plan("recent") is None and jobs.load(recent.id) is None
+        assert state.get_plan(plan.plan_id) and state.get_plan("in_flight")
+
+
 def test_change_feed_records_a_plan_in_order_and_resumes_from_a_cursor(
     init_and_plan_context: t.Callable,
 ):
